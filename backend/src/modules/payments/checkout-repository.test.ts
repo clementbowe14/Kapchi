@@ -435,6 +435,26 @@ describe("CheckoutRepository", () => {
     }
   });
 
+  it("inserts a SQL null fabric snapshot for an item without fabric", async () => {
+    const row = itemRow();
+    const { pool, query } = createPool((sql) => {
+      if (sql.includes("from carts")) {
+        return { rows: [cartRow()] };
+      }
+      return mutableStateResult(sql, row) ??
+        { rows: sql.includes("from cart_items ci") ? [row] : [] };
+    });
+
+    await new CheckoutRepository(pool).prepareCheckout(context, contact, policyAssertion);
+
+    const itemInsert = query.mock.calls.find(([sql]) =>
+      sql.includes("insert into order_items"),
+    );
+    expect(itemInsert?.[1]?.[4]).toBeNull();
+    expect(itemInsert?.[1]?.[12]).toBeNull();
+    expect(query.mock.calls.at(-1)?.[0]).toBe("commit");
+  });
+
   it("materializes safe order snapshots and transfers reservation references", async () => {
     const row = itemRow({
       fabric_color_name: "Royal Blue",
@@ -510,6 +530,13 @@ describe("CheckoutRepository", () => {
       id: ids.listing,
       slug: "graduation-stole",
       title: "Graduation Stole"
+    });
+    expect(JSON.parse(String(itemInsert?.[1]?.[12]))).toEqual({
+      colorName: "Royal Blue",
+      id: ids.fabric,
+      material: "Satin",
+      name: "Royal Blue Satin",
+      sku: "FAB-BLUE"
     });
     expect(JSON.stringify(itemInsert?.[1])).not.toContain("url");
     expect(

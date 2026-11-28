@@ -514,7 +514,7 @@ export class CheckoutRepository {
               slug: item.listing_slug,
               title: item.listing_title
             }),
-            JSON.stringify(fabricSnapshot),
+            fabricSnapshot === null ? null : JSON.stringify(fabricSnapshot),
             JSON.stringify({
               fontOptionId: customization.fontOptionId,
               imageAssetId: item.customization_asset_id,
