@@ -34,6 +34,51 @@ jobs:
       - name: Validate launch record template shape
         run: node scripts/validate-launch-record.mjs --template --record docs/runbooks/templates/launch-record.json
 
+  payment-webhook-replay:
+    name: Verify signed payment webhook replay
+    runs-on: ubuntu-latest
+    container: node:24-bookworm
+    timeout-minutes: 10
+    services:
+      postgres:
+        image: postgres:17-alpine
+        # Only this job's private container network can reach the disposable database.
+        env:
+          POSTGRES_DB: kapchi_test
+          POSTGRES_USER: kapchi
+          POSTGRES_HOST_AUTH_METHOD: trust
+        options: >-
+          --health-cmd "pg_isready -U kapchi -d kapchi_test"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - run: npm ci
+      - name: Migrate and test against disposable PostgreSQL
+        env:
+          NODE_ENV: test
+          KAPCHI_ENVIRONMENT: test
+          DATABASE_URL: postgresql://kapchi@postgres/kapchi_test
+          DATABASE_DIRECT_URL: postgresql://kapchi@postgres/kapchi_test
+          CLERK_PUBLISHABLE_KEY: ci-placeholder
+          CLERK_SECRET_KEY: ci-placeholder
+          CLERK_JWT_ISSUER: https://clerk.candidate.invalid
+          CLERK_JWKS_URL: https://clerk.candidate.invalid/.well-known/jwks.json
+          CLERK_WEBHOOK_SECRET: ci-placeholder
+          STRIPE_SECRET_KEY: ci-placeholder
+          STRIPE_WEBHOOK_SECRET: ci-placeholder
+          REDIS_URL: redis://127.0.0.1:6379
+          RUN_DATABASE_INTEGRATION_TESTS: "true"
+        run: |
+          npm run db:migrate:apply
+          npm test -- src/modules/payments/success-state.database.integration.test.ts
+
   secrets:
     name: Gitleaks tracked tree and pull-request history
     runs-on: ubuntu-latest
