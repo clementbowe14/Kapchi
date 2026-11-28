@@ -82,6 +82,7 @@ jobs:
           RUN_DATABASE_INTEGRATION_TESTS: "true"
         run: |
           export DATABASE_URL="postgresql://kapchi:${PGPASSWORD}@127.0.0.1:${PGPORT}/kapchi_test"
+          export DATABASE_DIRECT_URL="$DATABASE_URL"
           npm run db:migrate:apply
           npm test -- src/modules/payments/success-state.database.integration.test.ts
 

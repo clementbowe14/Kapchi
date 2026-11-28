@@ -128,14 +128,19 @@ integrationDescribe("signed Stripe payment delivery", () => {
 
       const firstEvent = eventBody(eventIds[0]);
       await deliver(firstEvent);
-      await deliver(firstEvent);
 
-      // Another event about the same payment can restore a missing confirmation, not consume stock again.
+      // A duplicate skips processing; a distinct event can restore a missing confirmation.
       const removed = await pool.query(
         `delete from transactional_notification_intents where order_id = $1 and kind = 'order.confirmed'`,
         [orderId],
       );
       expect(removed.rowCount).toBe(1);
+      await deliver(firstEvent);
+      const replayed = await pool.query(
+        `select 1 from transactional_notification_intents where order_id = $1 and kind = 'order.confirmed'`,
+        [orderId],
+      );
+      expect(replayed.rows).toEqual([]);
       await deliver(eventBody(eventIds[1]));
     } finally {
       await app.close();
