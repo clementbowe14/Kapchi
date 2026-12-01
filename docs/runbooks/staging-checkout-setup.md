@@ -16,11 +16,10 @@ rest of the staging release gate.
    from the Kapchi repository. Use `client/` (Next.js, `npm run build`, include
    source files outside the root for the shared policy artifacts) and `backend/`
    ([Fastify detection](https://vercel.com/docs/frameworks/backend/fastify)).
-   Use stable, same-site HTTPS sibling aliases, such as
-   `shop.staging.example.com` and `api.staging.example.com`. Keep the
-   storefront access-restricted. Make only the staging API alias reachable by
-   Stripe; do not change production projects' protection or put a Vercel
-   bypass token in the webhook URL.
+   Use the two projects' HTTPS Preview URLs for the manual checkout replay.
+   Keep the storefront access-restricted. Make only the isolated staging API
+   reachable by Stripe; do not change production projects' protection or put
+   a Vercel bypass token in the webhook URL.
 3. Configure values for **Preview, branch `staging` only**, never Production
    or general Preview. Enable [Vercel system variables](https://vercel.com/docs/environment-variables/system-environment-variables)
    so the API can verify the branch and report its commit and deployment ID.
@@ -37,7 +36,8 @@ rest of the staging release gate.
 | API | `DATABASE_URL`, `DATABASE_DIRECT_URL` | Pooled and direct connections to `kapchi_staging`, both with `sslmode=verify-full` |
 | API | `REDIS_URL`, `CRON_SECRET` | Staging-only TLS connection and independently generated secret |
 | Both | `BLOB_READ_WRITE_TOKEN`, `ASSET_UPLOAD_CALLBACK_SECRET_CURRENT`, `ASSET_UPLOAD_CALLBACK_KEY_ID_CURRENT` | Staging private Blob token and matching callback values; API uses token authentication, not Vercel OIDC |
-| Storefront | `NEXT_PUBLIC_API_BASE_URL`, `BACKEND_INTERNAL_URL` | Exact staging API HTTPS origin |
+| Storefront | `KAPCHI_ENVIRONMENT`, `NEXT_PUBLIC_API_BASE_URL` | `staging` and `/api/staging-commerce` |
+| Storefront | `BACKEND_INTERNAL_URL` | Exact HTTPS origin of the verified staging API Preview, no trailing slash |
 | Storefront | `NEXT_PUBLIC_CLERK_PUBLISHABLE_KEY`, `CLERK_SECRET_KEY` | Same Clerk test instance as API |
 
 For the replay, leave all outbound messaging variables unset. Use an email-type
@@ -45,6 +45,14 @@ contact with a synthetic address. Keep secrets in provider settings or a local
 credential store, not Git, chat, or evidence. See
 [environment ownership](./production-environment.md) for the remaining shared
 hardening and connection-budget settings.
+
+Two separate `vercel.app` project hosts are cross-site. The storefront Preview
+rewrites only customer cart, checkout, and order reads/lookups to the configured
+Fastify API so the browser keeps the existing secure, host-only guest cookie.
+Catalog reads already use the API server-side. Admin, artwork upload, and the
+Stripe webhook are not routed through this prefix. Do not use this manual
+workaround as evidence that the full automated gate's same-site alias
+requirement has passed.
 
 ## Stripe destination
 
