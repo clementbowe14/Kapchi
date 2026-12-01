@@ -11,6 +11,7 @@ const environmentSchema = Joi.object({
   NODE_ENV: Joi.string()
     .valid("development", "test", "production")
     .default("development"),
+  KAPCHI_ENVIRONMENT: Joi.string().valid("local", "test", "staging", "production").optional(),
   HOST: Joi.string().hostname().allow("0.0.0.0", "localhost").default("0.0.0.0"),
   PORT: Joi.number().port().default(4000),
   LOG_LEVEL: Joi.string()
@@ -21,6 +22,7 @@ const environmentSchema = Joi.object({
   RELEASE_DEPLOYMENT_ID: Joi.string().trim().optional(),
   VERCEL: Joi.string().valid("1").optional(),
   VERCEL_ENV: Joi.string().valid("production", "preview", "development").optional(),
+  VERCEL_GIT_COMMIT_REF: Joi.string().trim().optional(),
   VERCEL_GIT_COMMIT_SHA: Joi.string().trim().optional(),
   VERCEL_DEPLOYMENT_ID: Joi.string().trim().optional(),
   CRON_SECRET: Joi.string().trim().optional(),
@@ -160,6 +162,7 @@ type EnvironmentShape = {
   MESSAGE_WEBHOOK_SECRET?: string;
   MESSAGE_CANARY_DESTINATION?: string;
   NODE_ENV: "development" | "test" | "production";
+  KAPCHI_ENVIRONMENT?: "local" | "test" | "staging" | "production";
   ORDER_LOOKUP_BASE_URL: string;
   PORT: number;
   REDIS_URL: string;
@@ -174,6 +177,7 @@ type EnvironmentShape = {
   VERCEL?: "1";
   VERCEL_DEPLOYMENT_ID?: string;
   VERCEL_ENV?: "development" | "preview" | "production";
+  VERCEL_GIT_COMMIT_REF?: string;
   VERCEL_GIT_COMMIT_SHA?: string;
 };
 
@@ -293,15 +297,19 @@ function productionConfigurationErrors(environment: EnvironmentShape) {
   if (environment.DATABASE_SSL_MODE === "disable" || environment.DATABASE_SSL_MODE === "no-verify") {
     errors.push("- DATABASE_SSL_MODE: must verify TLS in production");
   }
-  if (/^(sk_test_|rk_test_|test|placeholder)/i.test(environment.STRIPE_SECRET_KEY)) {
-    errors.push("- STRIPE_SECRET_KEY: test or placeholder credentials are forbidden in production");
-  }
-  for (const [name, value] of [
-    ["CLERK_PUBLISHABLE_KEY", environment.CLERK_PUBLISHABLE_KEY],
-    ["CLERK_SECRET_KEY", environment.CLERK_SECRET_KEY]
-  ] as const) {
-    if (/^(pk_test_|sk_test_|test|placeholder)/i.test(value)) {
-      errors.push(`- ${name}: test or placeholder credentials are forbidden in production`);
+  if (environment.KAPCHI_ENVIRONMENT === "staging") {
+    errors.push(...stagingConfigurationErrors(environment, origins[0]));
+  } else {
+    if (/^(sk_test_|rk_test_|test|placeholder)/i.test(environment.STRIPE_SECRET_KEY)) {
+      errors.push("- STRIPE_SECRET_KEY: test or placeholder credentials are forbidden in production");
+    }
+    for (const [name, value] of [
+      ["CLERK_PUBLISHABLE_KEY", environment.CLERK_PUBLISHABLE_KEY],
+      ["CLERK_SECRET_KEY", environment.CLERK_SECRET_KEY]
+    ] as const) {
+      if (/^(pk_test_|sk_test_|test|placeholder)/i.test(value)) {
+        errors.push(`- ${name}: test or placeholder credentials are forbidden in production`);
+      }
     }
   }
 
@@ -347,6 +355,43 @@ function productionConfigurationErrors(environment: EnvironmentShape) {
   return errors;
 }
 
+function stagingConfigurationErrors(environment: EnvironmentShape, storefrontOrigin: string | undefined) {
+  const errors: string[] = [];
+  if (environment.VERCEL !== "1" || environment.VERCEL_ENV !== "preview" ||
+      environment.VERCEL_GIT_COMMIT_REF !== "staging") {
+    errors.push("- KAPCHI_ENVIRONMENT: staging is allowed only on the Vercel Preview staging branch");
+  }
+  if (!/^(sk|rk)_test_/.test(environment.STRIPE_SECRET_KEY)) {
+    errors.push("- STRIPE_SECRET_KEY: staging requires a Stripe test-mode key");
+  }
+  if (!environment.CLERK_PUBLISHABLE_KEY.startsWith("pk_test_") ||
+      !environment.CLERK_SECRET_KEY.startsWith("sk_test_")) {
+    errors.push("- CLERK_PUBLISHABLE_KEY and CLERK_SECRET_KEY: staging requires a Clerk test instance");
+  }
+
+  for (const key of ["DATABASE_URL", "DATABASE_DIRECT_URL"] as const) {
+    const value = environment[key];
+    if (!value) continue; // The shared checks require the direct URL.
+    const url = URL.parse(value);
+    if (!url || url.pathname !== "/kapchi_staging" ||
+        url.searchParams.getAll("sslmode").join(",") !== "verify-full" ||
+        url.searchParams.has("host") || url.searchParams.has("ssl")) {
+      errors.push(`- ${key}: staging requires the kapchi_staging database with sslmode=verify-full`);
+    }
+  }
+
+  for (const key of ["STRIPE_CHECKOUT_SUCCESS_URL", "STRIPE_CHECKOUT_CANCEL_URL", "ORDER_LOOKUP_BASE_URL"] as const) {
+    // The order lookup setting is parsed separately; keep malformed values in the normal error flow.
+    if (URL.parse(environment[key])?.origin !== storefrontOrigin || !storefrontOrigin) {
+      errors.push(`- ${key}: staging requires the configured staging storefront origin`);
+    }
+  }
+  if (environment.MESSAGE_DELIVERY_URL || environment.MESSAGE_DELIVERY_TOKEN) {
+    errors.push("- MESSAGE_DELIVERY_URL: outbound messaging must stay disabled for checkout replay staging");
+  }
+  return errors;
+}
+
 export function validateEnvironment(
   environmentInput: NodeJS.ProcessEnv = process.env,
   source: BackendEnvironmentSource = environmentSource,
@@ -368,6 +413,9 @@ export function validateEnvironment(
   }
 
   const environment = value as EnvironmentShape;
+  if (environment.KAPCHI_ENVIRONMENT === "staging" && environment.NODE_ENV !== "production") {
+    throw new Error("Invalid backend environment configuration: staging requires NODE_ENV=production");
+  }
   const productionErrors = productionConfigurationErrors(environment);
   if (productionErrors.length > 0) {
     throw new Error([

@@ -43,6 +43,24 @@ const productionEnvironment: NodeJS.ProcessEnv = {
   STRIPE_WEBHOOK_SECRET: "s".repeat(32)
 };
 
+const stagingEnvironment: NodeJS.ProcessEnv = {
+  ...productionEnvironment,
+  KAPCHI_ENVIRONMENT: "staging",
+  VERCEL: "1",
+  VERCEL_ENV: "preview",
+  VERCEL_GIT_COMMIT_REF: "staging",
+  CORS_ALLOWED_ORIGINS: "https://shop.staging.kapchi.example",
+  CLERK_AUTHORIZED_PARTIES: "https://shop.staging.kapchi.example",
+  CLERK_PUBLISHABLE_KEY: "pk_test_clerk_fixture",
+  CLERK_SECRET_KEY: "sk_test_clerk_fixture",
+  ORDER_LOOKUP_BASE_URL: "https://shop.staging.kapchi.example",
+  STRIPE_CHECKOUT_SUCCESS_URL: "https://shop.staging.kapchi.example/checkout/confirmation",
+  STRIPE_CHECKOUT_CANCEL_URL: "https://shop.staging.kapchi.example/cart",
+  STRIPE_SECRET_KEY: "sk_test_stripe_fixture",
+  DATABASE_URL: "postgres://user@db.example/kapchi_staging?sslmode=verify-full",
+  DATABASE_DIRECT_URL: "postgres://user@db.example/kapchi_staging?sslmode=verify-full"
+};
+
 for (const [key, value] of Object.entries({
   ...requiredEnvironment,
   NODE_ENV: "test"
@@ -170,6 +188,33 @@ describe("checkout redirect environment", () => {
     expect(() => validateEnvironment({ ...productionEnvironment, DATABASE_SSL_MODE: "no-verify" })).toThrow(/DATABASE_SSL_MODE/);
     expect(() => validateEnvironment({ ...productionEnvironment, ASSET_UPLOAD_CALLBACK_SECRET_CURRENT: "short" })).toThrow(/ASSET_UPLOAD_CALLBACK_SECRET_CURRENT/);
     expect(() => validateEnvironment({ ...productionEnvironment, CRON_SECRET: "short" })).toThrow(/CRON_SECRET/);
+  });
+
+  it("accepts test providers only for the production-strength Vercel staging preview", () => {
+    expect(validateEnvironment(stagingEnvironment)).toMatchObject({
+      KAPCHI_ENVIRONMENT: "staging",
+      NODE_ENV: "production",
+      DATABASE_SSL_MODE: "require"
+    });
+  });
+
+  it.each([
+    [{ NODE_ENV: "test" }, /requires NODE_ENV=production/],
+    [{ VERCEL_ENV: "production" }, /only on the Vercel Preview staging branch/],
+    [{ VERCEL_GIT_COMMIT_REF: "main" }, /only on the Vercel Preview staging branch/],
+    [{ VERCEL_GIT_COMMIT_REF: undefined }, /only on the Vercel Preview staging branch/],
+    [{ KAPCHI_ENVIRONMENT: undefined }, /test or placeholder credentials are forbidden in production/],
+    [{ STRIPE_SECRET_KEY: "sk_live_fixture" }, /Stripe test-mode/],
+    [{ CLERK_SECRET_KEY: "sk_live_fixture" }, /Clerk test instance/],
+    [{ DATABASE_URL: "postgres://user@db.example/kapchi?sslmode=verify-full" }, /DATABASE_URL/],
+    [{ DATABASE_DIRECT_URL: "postgres://user@db.example/kapchi?sslmode=verify-full" }, /DATABASE_DIRECT_URL/],
+    [{ DATABASE_DIRECT_URL: "postgres://user@db.example/kapchi_staging?sslmode=require" }, /verify-full/],
+    [{ DATABASE_SSL_MODE: "no-verify" }, /DATABASE_SSL_MODE/],
+    [{ STRIPE_CHECKOUT_CANCEL_URL: "https://shop.other.example/cart" }, /staging storefront origin/],
+    [{ ORDER_LOOKUP_BASE_URL: "not-a-url" }, /ORDER_LOOKUP_BASE_URL/],
+    [{ MESSAGE_DELIVERY_URL: "https://mail.example/send" }, /outbound messaging must stay disabled/]
+  ] as const)("rejects unsafe staging configuration (%o)", (override, expected) => {
+    expect(() => validateEnvironment({ ...stagingEnvironment, ...override })).toThrow(expected);
   });
 
   it("validates the transactional order lookup origin", () => {
