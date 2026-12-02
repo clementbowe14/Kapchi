@@ -1,4 +1,4 @@
-import { buildServer } from "./app.js";
+import { buildServer } from "./build-server.js";
 import { config } from "./config/index.js";
 import { safeErrorDetails } from "./observability/safe-error.js";
 

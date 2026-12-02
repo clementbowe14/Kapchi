@@ -3,13 +3,15 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { validateFastifyEntrypoint, validateMigrationWorkflow, validateProCronTemplate } from "./validate-deployment.mjs";
+import { findFastifyEntrypoints, validateFastifyEntrypoint, validateMigrationWorkflow, validateProCronTemplate } from "./validate-deployment.mjs";
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 test("Fastify uses Vercel zero-configuration entrypoint detection", async () => {
   const text = await readFile(path.join(root, "backend/src/server.ts"), "utf8");
-  assert.deepEqual(validateFastifyEntrypoint(text), { entrypoint: "src/server.ts", platform: "vercel-zero-config" });
+  const candidates = await findFastifyEntrypoints(path.join(root, "backend"));
+  assert.deepEqual(validateFastifyEntrypoint(text, candidates), { entrypoint: "src/server.ts", platform: "vercel-zero-config" });
+  assert.throws(() => validateFastifyEntrypoint(text, ["src/app.ts", ...candidates]), /detect only src\/server\.ts/);
 });
 
 test("Pro cron template preserves the required production cadence", async () => {

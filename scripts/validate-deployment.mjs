@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 
 import assert from "node:assert/strict";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import process from "node:process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -28,9 +28,20 @@ function assertNoSecretLikeValues(text, label) {
   }
 }
 
-export function validateFastifyEntrypoint(text) {
+export async function findFastifyEntrypoints(backendRoot) {
+  const candidates = /^(?:app|index|server)\.(?:js|mjs|cjs|ts|cts|mts)$/;
+  const files = await readdir(backendRoot);
+  const source = await readdir(path.join(backendRoot, "src"));
+  return [
+    ...files.filter((file) => candidates.test(file)),
+    ...source.filter((file) => candidates.test(file)).map((file) => `src/${file}`)
+  ];
+}
+
+export function validateFastifyEntrypoint(text, candidates) {
+  assert.deepEqual(candidates, ["src/server.ts"], "Vercel must detect only src/server.ts as the Fastify entrypoint");
   for (const fragment of [
-    'import { buildServer } from "./app.js"',
+    'import { buildServer } from "./build-server.js"',
     "const server = await buildServer()",
     "await server.listen({"
   ]) {
@@ -70,7 +81,10 @@ export function validateMigrationWorkflow(text) {
 
 async function main() {
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-  const configuration = validateFastifyEntrypoint(await readFile(path.join(root, "backend/src/server.ts"), "utf8"));
+  const configuration = validateFastifyEntrypoint(
+    await readFile(path.join(root, "backend/src/server.ts"), "utf8"),
+    await findFastifyEntrypoints(path.join(root, "backend"))
+  );
   const cronTemplate = validateProCronTemplate(await readFile(path.join(root, "deploy/vercel.crons.pro.template.json"), "utf8"));
   const workflow = validateMigrationWorkflow(await readFile(path.join(root, ".github/workflows/production-migrate.yml"), "utf8"));
   console.log(JSON.stringify({ event: "deployment.configuration.validated", ...configuration, ...cronTemplate, ...workflow }));
