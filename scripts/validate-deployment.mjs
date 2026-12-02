@@ -43,8 +43,11 @@ export function validateFastifyEntrypoint(text, candidates) {
   for (const fragment of [
     'import Fastify, { LogController } from "fastify"',
     "const server = Fastify({",
-    "await registerServerPlugins(server)",
-    "await server.listen({"
+    "registerServerPlugins(server)",
+    "export default async function handler(",
+    "await server.ready()",
+    'if (process.env.VERCEL !== "1")',
+    "server.listen({"
   ]) {
     assert.ok(text.includes(fragment), `Fastify entrypoint is missing: ${fragment}`);
   }

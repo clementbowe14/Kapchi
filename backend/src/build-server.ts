@@ -28,46 +28,46 @@ import redisPlugin from "./plugins/redis.js";
 import originSecurityPlugin, { isAllowedBrowserOrigin } from "./plugins/origin-security.js";
 import requestObservabilityPlugin from "./plugins/request-observability.js";
 
-export async function registerServerPlugins(app: FastifyInstance) {
-  await app.register(requestObservabilityPlugin);
+export function registerServerPlugins(app: FastifyInstance) {
+  app.register(requestObservabilityPlugin);
 
-  await app.register(cors, {
+  app.register(cors, {
     credentials: true,
     origin(origin, callback) {
       callback(null, isAllowedBrowserOrigin(origin, config.app.allowedOrigins) && Boolean(origin));
     }
   });
 
-  await app.register(originSecurityPlugin);
+  app.register(originSecurityPlugin);
 
-  await app.register(helmet);
-  await app.register(sensible);
-  await app.register(cookie);
-  await app.register(postgresPlugin);
-  await app.register(redisPlugin);
+  app.register(helmet);
+  app.register(sensible);
+  app.register(cookie);
+  app.register(postgresPlugin);
+  app.register(redisPlugin);
 
   app.addHook("onClose", async () => {
     await closeDatabasePool();
   });
 
-  await app.register(authPlugin);
-  await app.register(adminBoundaryPlugin);
-  await app.register(healthPlugin);
-  await app.register(operationsPlugin);
+  app.register(authPlugin);
+  app.register(adminBoundaryPlugin);
+  app.register(healthPlugin);
+  app.register(operationsPlugin);
 
-  await app.register(adminAnalyticsPlugin, { prefix: "/admin/analytics" });
-  await app.register(adminAssetsPlugin, { prefix: "/admin/orders" });
-  await app.register(adminInventoryPlugin, { prefix: "/admin/inventory" });
-  await app.register(adminMessagingPlugin);
-  await app.register(adminOrdersPlugin, { prefix: "/admin/orders" });
-  await app.register(assetsPlugin, { prefix: "/assets" });
-  await app.register(usersPlugin, { prefix: "/users" });
-  await app.register(listingsPlugin, { prefix: "/listings" });
-  await app.register(cartPlugin, { prefix: "/cart" });
-  await app.register(ordersPlugin);
-  await app.register(paymentsPlugin, { prefix: "/payments" });
-  await app.register(refundsPlugin, { prefix: "/admin" });
-  await app.register(shippingPlugin, { prefix: "/admin" });
+  app.register(adminAnalyticsPlugin, { prefix: "/admin/analytics" });
+  app.register(adminAssetsPlugin, { prefix: "/admin/orders" });
+  app.register(adminInventoryPlugin, { prefix: "/admin/inventory" });
+  app.register(adminMessagingPlugin);
+  app.register(adminOrdersPlugin, { prefix: "/admin/orders" });
+  app.register(assetsPlugin, { prefix: "/assets" });
+  app.register(usersPlugin, { prefix: "/users" });
+  app.register(listingsPlugin, { prefix: "/listings" });
+  app.register(cartPlugin, { prefix: "/cart" });
+  app.register(ordersPlugin);
+  app.register(paymentsPlugin, { prefix: "/payments" });
+  app.register(refundsPlugin, { prefix: "/admin" });
+  app.register(shippingPlugin, { prefix: "/admin" });
 
   registerErrorHandler(app);
 }
