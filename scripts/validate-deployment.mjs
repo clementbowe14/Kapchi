@@ -41,8 +41,9 @@ export async function findFastifyEntrypoints(backendRoot) {
 export function validateFastifyEntrypoint(text, candidates) {
   assert.deepEqual(candidates, ["src/server.ts"], "Vercel must detect only src/server.ts as the Fastify entrypoint");
   for (const fragment of [
-    'import { buildServer } from "./build-server.js"',
-    "const server = await buildServer()",
+    'import Fastify, { LogController } from "fastify"',
+    "const server = Fastify({",
+    "await registerServerPlugins(server)",
     "await server.listen({"
   ]) {
     assert.ok(text.includes(fragment), `Fastify entrypoint is missing: ${fragment}`);

@@ -12,6 +12,7 @@ test("Fastify uses Vercel zero-configuration entrypoint detection", async () => 
   const candidates = await findFastifyEntrypoints(path.join(root, "backend"));
   assert.deepEqual(validateFastifyEntrypoint(text, candidates), { entrypoint: "src/server.ts", platform: "vercel-zero-config" });
   assert.throws(() => validateFastifyEntrypoint(text, ["src/app.ts", ...candidates]), /detect only src\/server\.ts/);
+  assert.throws(() => validateFastifyEntrypoint(text.replace(/import Fastify[^\n]+\n/, ""), candidates), /import Fastify/);
 });
 
 test("Pro cron template preserves the required production cadence", async () => {

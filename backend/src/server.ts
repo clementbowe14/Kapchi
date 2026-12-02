@@ -1,10 +1,21 @@
-import { buildServer } from "./build-server.js";
+import Fastify, { LogController } from "fastify";
+import { registerServerPlugins } from "./build-server.js";
 import { config } from "./config/index.js";
+import { createLoggerOptions } from "./observability/logger.js";
 import { safeErrorDetails } from "./observability/safe-error.js";
+import { generateRequestId } from "./plugins/request-observability.js";
 
-const server = await buildServer();
+const server = Fastify({
+  genReqId: generateRequestId,
+  logger: createLoggerOptions(config.app.logLevel),
+  logController: new LogController({
+    disableRequestLogging: true,
+    requestIdLogLabel: "requestId"
+  })
+});
 
 try {
+  await registerServerPlugins(server);
   await server.listen({
     host: config.app.host,
     port: config.app.port

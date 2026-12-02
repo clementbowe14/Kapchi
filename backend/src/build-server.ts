@@ -2,7 +2,7 @@ import cors from "@fastify/cors";
 import cookie from "@fastify/cookie";
 import helmet from "@fastify/helmet";
 import sensible from "@fastify/sensible";
-import * as fastify from "fastify";
+import type { FastifyInstance } from "fastify";
 import { config } from "./config/index.js";
 import { closeDatabasePool } from "./database/index.js";
 import adminAnalyticsPlugin from "./modules/admin-analytics/plugin.js";
@@ -22,25 +22,13 @@ import paymentsPlugin from "./modules/payments/plugin.js";
 import refundsPlugin from "./modules/refunds/plugin.js";
 import shippingPlugin from "./modules/shipping/plugin.js";
 import usersPlugin from "./modules/users/plugin.js";
-import { createLoggerOptions } from "./observability/logger.js";
 import { registerErrorHandler } from "./plugins/error-handler.js";
 import postgresPlugin from "./plugins/postgres.js";
 import redisPlugin from "./plugins/redis.js";
 import originSecurityPlugin, { isAllowedBrowserOrigin } from "./plugins/origin-security.js";
-import requestObservabilityPlugin, {
-  generateRequestId
-} from "./plugins/request-observability.js";
+import requestObservabilityPlugin from "./plugins/request-observability.js";
 
-export async function buildServer() {
-  const app = fastify.fastify({
-    genReqId: generateRequestId,
-    logger: createLoggerOptions(config.app.logLevel),
-    logController: new fastify.LogController({
-      disableRequestLogging: true,
-      requestIdLogLabel: "requestId"
-    })
-  });
-
+export async function registerServerPlugins(app: FastifyInstance) {
   await app.register(requestObservabilityPlugin);
 
   await app.register(cors, {
@@ -82,6 +70,4 @@ export async function buildServer() {
   await app.register(shippingPlugin, { prefix: "/admin" });
 
   registerErrorHandler(app);
-
-  return app;
 }
