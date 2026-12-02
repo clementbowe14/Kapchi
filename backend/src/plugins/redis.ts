@@ -12,8 +12,13 @@ declare module "fastify" {
 }
 
 const redisPlugin: FastifyPluginAsync = async (fastify) => {
+  const url = new URL(config.cache.redisUrl);
   const redis = createClient({
-    url: config.cache.redisUrl
+    url: url.href,
+    socket: {
+      connectTimeout: 2000,
+      ...(url.protocol === "rediss:" ? { tls: true as const, servername: url.hostname } : {})
+    }
   });
 
   redis.on("error", (error) => {
@@ -23,7 +28,20 @@ const redisPlugin: FastifyPluginAsync = async (fastify) => {
     );
   });
 
-  await redis.connect();
+  fastify.log.info("Connecting to Redis");
+  const startupTimeout = setTimeout(() => {
+    if (redis.isOpen && !redis.isReady) {
+      fastify.log.error("Redis startup connection timed out");
+      redis.destroy();
+    }
+  }, 4500);
+  try {
+    await redis.connect();
+    if (!redis.isReady) throw new Error("Redis did not become ready during startup");
+    fastify.log.info("Redis connected");
+  } finally {
+    clearTimeout(startupTimeout);
+  }
 
   fastify.decorate("redis", redis);
 
