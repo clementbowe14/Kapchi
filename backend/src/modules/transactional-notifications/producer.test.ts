@@ -41,7 +41,7 @@ describe("transactional notification intent producers", () => {
     ]));
   });
 
-  it("recovers an exact replay and rejects a conflicting replay", async () => {
+  it("recovers an exact replay without a write privilege and rejects a conflicting replay", async () => {
     const exactRow = {
       id: "intent-1",
       kind: "order.cancelled",
@@ -65,6 +65,7 @@ describe("transactional notification intent producers", () => {
       sourceId: orderId,
       sourceType: "order"
     })).resolves.toEqual({ created: false, id: "intent-1" });
+    expect(exact.mock.calls[1]?.[0]).not.toMatch(/for\s+(?:no\s+key\s+|key\s+)?(?:update|share)/i);
 
     const conflict = vi.fn()
       .mockResolvedValueOnce({ rows: [] })
