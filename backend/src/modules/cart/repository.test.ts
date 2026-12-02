@@ -64,6 +64,16 @@ function repository() {
   return new CartRepository(pool);
 }
 
+it("reads an add replay without requiring write privileges on its insert-only table", async () => {
+  const row = { cart_item_id: ids.variant, request_fingerprint: "fingerprint" };
+  const query = vi.fn().mockResolvedValue({ rows: [row] });
+  const client = { query } as unknown as PoolClient;
+
+  await expect(repository().loadAddIdempotency(client, ids.cart, "replay-key")).resolves.toEqual(row);
+  expect(query).toHaveBeenCalledWith(expect.stringContaining("from cart_add_idempotency_keys"), [ids.cart, "replay-key"]);
+  expect(query.mock.calls[0]?.[0]).not.toMatch(/for\s+(?:no\s+key\s+)?update/i);
+});
+
 describe("CartRepository asset ownership", () => {
   it("locks the validated asset and conditionally attaches the same owner state", async () => {
     const query = vi
