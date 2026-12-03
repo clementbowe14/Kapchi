@@ -77,7 +77,11 @@ jobs:
           RUN_DATABASE_INTEGRATION_TESTS: "true"
         run: |
           npm run db:migrate:apply
-          npm test -- src/modules/payments/success-state.database.integration.test.ts src/database/checkout-replay-permissions.database.integration.test.ts
+          npm test -- \
+            src/modules/payments/success-state.database.integration.test.ts \
+            src/database/checkout-replay-permissions.database.integration.test.ts \
+            src/modules/payments/plugin.test.ts \
+            src/modules/orders/plugin.test.ts
 
   secrets:
     name: Gitleaks tracked tree and pull-request history
