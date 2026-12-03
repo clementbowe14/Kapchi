@@ -12,6 +12,7 @@ import { config } from "../../config/index.js";
 import { safeErrorDetails } from "../../observability/safe-error.js";
 import { authMiddleware } from "../auth/index.js";
 import { getGuestCartSessionContext } from "../cart/guest-session.js";
+import { orderContactEmailSchema } from "../order-contact.js";
 import {
   CheckoutAlreadyCompleteError,
   CheckoutCatalogUnavailableError,
@@ -91,11 +92,7 @@ function normalizedPhone(value: string) {
 const checkoutSchema = Joi.object<CheckoutRequest>({
   cartId: Joi.string().guid().optional(),
   cartRevision: Joi.number().integer().min(0).optional(),
-  customerEmail: Joi.string()
-    .trim()
-    .lowercase()
-    .email({ tlds: { allow: false } })
-    .required(),
+  customerEmail: orderContactEmailSchema.required(),
   customerPhone: Joi.string()
     .trim()
     .max(64)
