@@ -293,12 +293,12 @@ export class CartRepository {
     cartId: string,
     idempotencyKey: string,
   ) {
+    // The caller holds the parent cart lock; the idempotency record is insert-only.
     const result = await client.query<AddIdempotencyRow>(
       `
         select cart_item_id, request_fingerprint
         from cart_add_idempotency_keys
         where cart_id = $1 and idempotency_key = $2
-        for update
       `,
       [cartId, idempotencyKey],
     );
