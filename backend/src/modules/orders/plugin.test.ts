@@ -117,9 +117,11 @@ describe("ordersPlugin", () => {
     mocks.query.mockResolvedValue({ rows: [] });
   });
 
-  it("looks up an order when the submitted email matches", async () => {
+  it("looks up an order by a padded, mixed-case email with a reserved TLD", async () => {
     mocks.query
-      .mockResolvedValueOnce({ rows: [orderRow] })
+      .mockResolvedValueOnce({
+        rows: [{ ...orderRow, customer_email: "Customer@Example.test" }]
+      })
       .mockResolvedValueOnce({ rows: [itemRow] })
       .mockResolvedValueOnce({ rows: [] })
       .mockResolvedValueOnce({ rows: [policyRow] });
@@ -130,7 +132,7 @@ describe("ordersPlugin", () => {
       url: "/orders/lookup",
       payload: {
         orderId: "KAP-1001",
-        email: " customer@example.com "
+        email: " cUsToMeR@eXaMpLe.TeSt "
       }
     });
 
@@ -141,7 +143,7 @@ describe("ordersPlugin", () => {
       status: "confirmed",
       paymentStatus: "paid",
       fulfillmentStatus: "in_progress",
-      customerEmail: "Customer@Example.com",
+      customerEmail: "Customer@Example.test",
       customerPhone: "+1 (555) 010-1010",
       totalCents: 12900,
       currency: "usd",
@@ -177,6 +179,28 @@ describe("ordersPlugin", () => {
     await app.close();
   });
 
+  it("looks up an order by phone when no email is provided or stored", async () => {
+    mocks.query.mockResolvedValueOnce({
+      rows: [{ ...orderRow, customer_email: null }]
+    });
+
+    const app = await buildTestServer();
+    const response = await app.inject({
+      method: "POST",
+      url: "/orders/lookup",
+      payload: { orderId: "KAP-1001", phone: "15550101010" }
+    });
+
+    expect(response.statusCode).toBe(200);
+    expect(response.json()).toMatchObject({
+      publicOrderNumber: "KAP-1001",
+      customerEmail: null,
+      customerPhone: "+1 (555) 010-1010"
+    });
+
+    await app.close();
+  });
+
   it("returns safe asset metadata for customization images without exposing private URLs", async () => {
     mocks.query
       .mockResolvedValueOnce({ rows: [orderRow] })
@@ -205,17 +229,30 @@ describe("ordersPlugin", () => {
     await app.close();
   });
 
-  it("returns a generic 404 when the contact detail does not match", async () => {
-    mocks.query.mockResolvedValueOnce({ rows: [orderRow] });
+  it.each([
+    {
+      scenario: "the phone does not match",
+      payload: { orderId: "KAP-1001", phone: "5559999999" },
+      rows: [orderRow]
+    },
+    {
+      scenario: "the reserved-TLD email does not match",
+      payload: { orderId: "KAP-1001", email: "wrong@example.test" },
+      rows: [orderRow]
+    },
+    {
+      scenario: "the order does not exist",
+      payload: { orderId: "KAP-9999", email: "wrong@example.test" },
+      rows: []
+    }
+  ])("returns a generic 404 without loading related data when $scenario", async ({ payload, rows }) => {
+    mocks.query.mockResolvedValueOnce({ rows });
 
     const app = await buildTestServer();
     const response = await app.inject({
       method: "POST",
       url: "/orders/lookup",
-      payload: {
-        orderId: "KAP-1001",
-        phone: "5559999999"
-      }
+      payload
     });
 
     expect(response.statusCode).toBe(404);
@@ -225,6 +262,28 @@ describe("ordersPlugin", () => {
       statusCode: 404
     });
     expect(mocks.query).toHaveBeenCalledTimes(1);
+    expect(mocks.query).toHaveBeenCalledWith(
+      expect.stringContaining("from orders"),
+      [payload.orderId]
+    );
+
+    await app.close();
+  });
+
+  it("rejects a malformed email before querying order data", async () => {
+    const app = await buildTestServer();
+    const response = await app.inject({
+      method: "POST",
+      url: "/orders/lookup",
+      payload: { orderId: "KAP-1001", email: "customer@@example.test" }
+    });
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toMatchObject({
+      error: "VALIDATION_ERROR",
+      statusCode: 400
+    });
+    expect(mocks.query).not.toHaveBeenCalled();
 
     await app.close();
   });

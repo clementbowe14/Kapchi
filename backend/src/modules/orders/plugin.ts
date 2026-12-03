@@ -5,6 +5,7 @@ import Joi from "joi";
 import type { Pool } from "pg";
 import { getDatabasePool } from "../../database/index.js";
 import { authMiddleware, requireAuth } from "../auth/index.js";
+import { orderContactEmailSchema } from "../order-contact.js";
 import {
   serializePolicySnapshot,
   type CustomerPolicySnapshot,
@@ -84,7 +85,7 @@ type CustomerSafeOrderItem = {
 
 const lookupSchema = Joi.object({
   orderId: Joi.string().trim().min(1).max(128).required(),
-  email: Joi.string().trim().email().optional(),
+  email: orderContactEmailSchema.optional(),
   phone: Joi.string().trim().min(3).max(64).optional()
 })
   .or("email", "phone")
