@@ -134,11 +134,12 @@ export async function ensureTransactionalNotificationIntent(
   );
   if (inserted.rows[0]) return { created: true, id: inserted.rows[0].id };
 
+  // The unique insert arbitrates replays; the delivery worker only changes delivery state.
   const existing = await client.query<ExistingIntentRow>(
     `select id, order_id, kind, source_type, source_id, payload_hash,
             recipient_channel, recipient_address, recipient_failure_code
        from transactional_notification_intents
-      where idempotency_key = $1 for share`,
+      where idempotency_key = $1`,
     [input.idempotencyKey],
   );
   const row = existing.rows[0];

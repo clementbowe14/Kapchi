@@ -17,7 +17,11 @@ integrationDescribe("signed Stripe payment delivery", () => {
   const orderItemId = randomUUID();
   const reservationId = randomUUID();
   const paymentIntentId = `pi_inventory_${randomUUID()}`;
-  const eventIds = [`evt_${randomUUID()}`, `evt_${randomUUID()}`];
+  const checkoutSessionId = `cs_test_${randomUUID().replaceAll("-", "")}`;
+  const paymentEventId = `evt_${randomUUID()}`;
+  const checkoutEventId = `evt_${randomUUID()}`;
+  const repairEventId = `evt_${randomUUID()}`;
+  const eventIds = [paymentEventId, checkoutEventId, repairEventId];
 
   beforeAll(async () => {
     const { createDatabasePool } = await import("../../database/client.js");
@@ -35,13 +39,13 @@ integrationDescribe("signed Stripe payment delivery", () => {
         insert into orders (
           id, public_order_number, status, payment_status, fulfillment_status,
           customer_email, preferred_contact_method, subtotal_cents, total_cents,
-          currency, stripe_payment_intent_id
+          currency, stripe_payment_intent_id, stripe_checkout_session_id
         ) values (
           $1, $2, 'pending_payment', 'checkout_started', 'not_started',
-          'payment-customer@example.test', 'email', 5000, 5000, 'usd', $3
+          'payment-customer@example.test', 'email', 5000, 5000, 'usd', $3, $4
         )
       `,
-      [orderId, `PAY-${orderId}`, paymentIntentId],
+      [orderId, `PAY-${orderId}`, paymentIntentId, checkoutSessionId],
     );
     await pool.query(
       `
@@ -77,6 +81,13 @@ integrationDescribe("signed Stripe payment delivery", () => {
   });
 
   it("processes signed webhook replay without duplicating payment, inventory, or confirmation", async () => {
+    const readConfirmationIntents = async () => {
+      const intents = await pool.query<{ id: string }>(
+        `select id from transactional_notification_intents where order_id = $1 and kind = 'order.confirmed'`,
+        [orderId],
+      );
+      return intents.rows;
+    };
     const [{ createPaymentsPlugin }, { config }] = await Promise.all([
       import("./plugin.js"),
       import("../../config/index.js")
@@ -95,24 +106,24 @@ integrationDescribe("signed Stripe payment delivery", () => {
         stripeClientFactory: () => stripe
       }), { prefix: "/payments" });
 
-      const eventBody = (id: string) => JSON.stringify({
+      const eventBody = (id: string, type: string, object: Record<string, unknown>) => ({
         id,
         object: "event",
-        type: "payment_intent.succeeded",
+        type,
         created: Math.floor(Date.now() / 1000),
         livemode: false,
-        data: {
-          object: {
-            id: paymentIntentId,
-            object: "payment_intent",
-            amount_received: 5000,
-            currency: "usd",
-            metadata: { order_id: orderId },
-            status: "succeeded"
-          }
-        }
+        data: { object }
       });
-      const deliver = async (payload: string) => {
+      const paymentIntentEvent = (id: string) => eventBody(id, "payment_intent.succeeded", {
+        id: paymentIntentId,
+        object: "payment_intent",
+        amount_received: 5000,
+        currency: "usd",
+        metadata: { order_id: orderId },
+        status: "succeeded"
+      });
+      const deliver = async (event: ReturnType<typeof eventBody>) => {
+        const payload = JSON.stringify(event);
         const response = await app.inject({
           method: "POST",
           url: "/payments/webhooks/stripe",
@@ -123,11 +134,27 @@ integrationDescribe("signed Stripe payment delivery", () => {
           payload
         });
         expect(response.statusCode).toBe(200);
-        expect(response.json()).toEqual({ event_type: "payment_intent.succeeded", received: true });
+        expect(response.json()).toEqual({ event_type: event.type, received: true });
       };
 
-      const firstEvent = eventBody(eventIds[0]);
+      const firstEvent = paymentIntentEvent(paymentEventId);
       await deliver(firstEvent);
+      const existing = await readConfirmationIntents();
+      expect(existing).toHaveLength(1);
+      await deliver(eventBody(checkoutEventId, "checkout.session.completed", {
+        id: checkoutSessionId,
+        object: "checkout.session",
+        payment_intent: paymentIntentId,
+        payment_status: "paid",
+        metadata: { order_id: orderId },
+        collected_information: { shipping_details: {
+          name: "Test Customer",
+          address: { line1: "123 Test Street", city: "San Francisco", state: "CA", postal_code: "94103", country: "US" }
+        } }
+      }));
+      expect(await readConfirmationIntents()).toEqual(existing);
+      const shipping = await pool.query("select shipping_address_status from orders where id = $1", [orderId]);
+      expect(shipping.rows).toEqual([{ shipping_address_status: "valid" }]);
 
       // A duplicate skips processing; a distinct event can restore a missing confirmation.
       const removed = await pool.query(
@@ -136,12 +163,8 @@ integrationDescribe("signed Stripe payment delivery", () => {
       );
       expect(removed.rowCount).toBe(1);
       await deliver(firstEvent);
-      const replayed = await pool.query(
-        `select 1 from transactional_notification_intents where order_id = $1 and kind = 'order.confirmed'`,
-        [orderId],
-      );
-      expect(replayed.rows).toEqual([]);
-      await deliver(eventBody(eventIds[1]));
+      expect(await readConfirmationIntents()).toEqual([]);
+      await deliver(paymentIntentEvent(repairEventId));
     } finally {
       await app.close();
     }
@@ -154,7 +177,7 @@ integrationDescribe("signed Stripe payment delivery", () => {
     const processedReceipt = {
       processing_status: "processed", attempt_count: 1, raw_payload_absent: true
     };
-    expect(receipts.rows).toEqual([processedReceipt, processedReceipt]);
+    expect(receipts.rows).toEqual([processedReceipt, processedReceipt, processedReceipt]);
     const payment = await pool.query(
       `select payment_status, (
          select count(*)::integer from order_events
@@ -189,12 +212,6 @@ integrationDescribe("signed Stripe payment delivery", () => {
       [orderItemId],
     );
     expect(events.rows[0].count).toBe(1);
-    const intents = await pool.query<{ count: number }>(
-      `select count(*)::integer as count
-         from transactional_notification_intents
-        where order_id = $1 and kind = 'order.confirmed'`,
-      [orderId],
-    );
-    expect(intents.rows[0].count).toBe(1);
+    expect(await readConfirmationIntents()).toHaveLength(1);
   });
 });
