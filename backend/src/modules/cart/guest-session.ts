@@ -405,7 +405,7 @@ export async function getGuestCartContext(
   return resolveGuestCartContext(request, sessionId);
 }
 
-/** Resolves cookie ownership without Redis. Checkout order eligibility does not imply cart expiry was checked. */
+/** Resolves cookie ownership without Redis, ahead of checkout history used only to preserve the cookie. */
 export async function getGuestCartReadContext(
   request: FastifyRequest,
 ): Promise<GuestCartReadContext | null> {
@@ -424,7 +424,8 @@ export async function getGuestCartReadContext(
       select
         c.id,
         (c.status = 'active' and c.expires_at > now()) is not true as checkout_started,
-        case when c.status = 'checkout_started' then ${GUEST_CART_PENDING_ORDER_SQL}
+        case when c.status = 'checkout_started' and c.expires_at > now()
+          then ${GUEST_CART_PENDING_ORDER_SQL}
           else false
         end as checkout_pending
       from carts c
@@ -439,7 +440,7 @@ export async function getGuestCartReadContext(
           )
         )
       order by ((c.status = 'active' and c.expires_at > now()) is true) desc,
-        c.created_at desc, c.id desc
+        checkout_pending desc, c.created_at desc, c.id desc
       limit 1
     `,
     [hashSessionId(sessionId)],
@@ -528,7 +529,7 @@ async function getGuestCartMutationState(request: FastifyRequest, sessionId: str
           bool_or(o.payment_status in ${SETTLED_PAYMENT_STATUSES_SQL}) as settled,
           bool_or(
             o.payment_status not in ${SETTLED_PAYMENT_STATUSES_SQL}
-            and (o.status <> 'cancelled' or c.status in ${CHECKOUT_CART_STATUSES_SQL})
+            and o.status <> 'cancelled'
           ) as unresolved
         from owned c
         join orders o on o.cart_id = c.id
