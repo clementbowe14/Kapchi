@@ -33,7 +33,7 @@ const {
   getGuestCartClaimContext,
   getGuestCartContext,
   getGuestCartReadContext,
-  getGuestCartSessionContext,
+  getGuestSessionId,
   getOrCreateGuestCartContext,
   MAX_GUEST_SESSION_RECORD_BYTES
 } = await import("./guest-session.js");
@@ -774,22 +774,11 @@ describe("guest session cart context", () => {
     );
   });
 
-  test("checkout lookup resolves the hashed cookie from PostgreSQL without Redis", async () => {
+  test("checkout status can read a valid guest cookie without selecting a cart", () => {
     const sessionId = "checkout_session_id_abcdefghijklmnopqrstuvwxyz123456";
-    const cartId = "53fcaccc-1baa-4072-abbb-c51d20f3588b";
-    const { calls: redisCalls, redis } = createRedisMock();
-    const { calls, database } = createDatabaseMock([{ rows: [{ id: cartId }] }]);
-
-    await expect(
-      getGuestCartSessionContext(
-        createRequestMock(redis, database, { session_id: sessionId }),
-      ),
-    ).resolves.toEqual({ cartId, sessionId });
-    expect(redisCalls.get).toHaveLength(0);
-    expect(calls).toHaveLength(1);
-    expect(calls[0].values).toEqual([sha256(sessionId)]);
-    expect(calls[0].values).not.toContain(sessionId);
-    expect(calls[0].text).toContain("status = 'checkout_started'");
+    expect(getGuestSessionId({ cookies: { session_id: sessionId } })).toBe(sessionId);
+    expect(getGuestSessionId({ cookies: { session_id: "short" } })).toBeNull();
+    expect(getGuestSessionId({ cookies: {} })).toBeNull();
   });
 
   test("claim lookup accepts only an active unexpired durable guest cart", async () => {

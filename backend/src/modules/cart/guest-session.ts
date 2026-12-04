@@ -457,39 +457,9 @@ export async function getGuestCartReadContext(
     : null;
 }
 
-export async function getGuestCartSessionContext(
-  request: FastifyRequest,
-): Promise<GuestCartContext | null> {
+export function getGuestSessionId(request: Pick<FastifyRequest, "cookies">): string | null {
   const sessionId = request.cookies[GUEST_SESSION_COOKIE];
-
-  if (!isValidSessionId(sessionId)) {
-    return null;
-  }
-
-  const result = await request.server.pg.query<{ id: string }>(
-    `
-      select id
-      from carts
-      where guest_token_hash = $1
-        and (
-          (status = 'active' and expires_at > now())
-          or status = 'checkout_started'
-        )
-      order by created_at desc, id desc
-      limit 1
-    `,
-    [hashSessionId(sessionId)],
-  );
-  const cartId = result.rows[0]?.id;
-
-  if (!cartId) {
-    return null;
-  }
-
-  return {
-    cartId,
-    sessionId
-  };
+  return isValidSessionId(sessionId) ? sessionId : null;
 }
 
 export async function getGuestCartClaimContext(

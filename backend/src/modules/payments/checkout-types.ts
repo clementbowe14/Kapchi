@@ -7,6 +7,7 @@ import type {
 export type { CustomerPolicySnapshot, PolicyAssertion };
 
 export type GuestCheckoutOwner = GuestCartContext & { expectedRevision?: number };
+export type CheckoutStatusOwner = { authSubject: string } | { sessionId: string };
 
 export type CheckoutCartOwner =
   | GuestCheckoutOwner
