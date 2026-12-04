@@ -24,6 +24,7 @@ import type {
   PolicyAssertion,
   CheckoutReviewIssue,
   CheckoutStatus,
+  CheckoutStatusOwner,
   GuestCheckoutBinding,
   GuestCheckoutOwner,
   PreparedCheckout
@@ -690,7 +691,7 @@ export class CheckoutRepository {
   }
 
   async getCheckoutStatus(
-    owner: CheckoutCartOwner,
+    owner: CheckoutStatusOwner,
     checkoutSessionId: string,
   ): Promise<CheckoutStatus | null> {
     const result = "authSubject" in owner
@@ -738,11 +739,10 @@ export class CheckoutRepository {
             join carts c on c.id = o.cart_id
             left join order_policy_assertions opa on opa.order_id = o.id
             where o.stripe_checkout_session_id = $1
-              and c.id = $2
-              and c.guest_token_hash = $3
+              and c.guest_token_hash = $2
             limit 1
           `,
-          [checkoutSessionId, owner.cartId, hashSessionId(owner.sessionId)],
+          [checkoutSessionId, hashSessionId(owner.sessionId)],
         );
     const order = result.rows[0];
 

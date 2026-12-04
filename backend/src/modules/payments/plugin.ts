@@ -11,7 +11,7 @@ import type Stripe from "stripe";
 import { config } from "../../config/index.js";
 import { safeErrorDetails } from "../../observability/safe-error.js";
 import { authMiddleware } from "../auth/index.js";
-import { getGuestCartReadContext, getGuestCartSessionContext } from "../cart/guest-session.js";
+import { getGuestCartReadContext, getGuestSessionId } from "../cart/guest-session.js";
 import { orderContactEmailSchema } from "../order-contact.js";
 import {
   CheckoutAlreadyCompleteError,
@@ -223,24 +223,22 @@ const checkoutSessionParamsSchema = Joi.object({
 
 async function resolveCheckoutOwner(
   request: FastifyRequest,
-  checkoutRequest?: Pick<CheckoutRequest, "cartId" | "cartRevision">,
+  checkoutRequest: Pick<CheckoutRequest, "cartId" | "cartRevision">,
 ) {
   if (request.auth) {
     return {
       authSubject: request.auth.userId,
-      ...(checkoutRequest?.cartId ? { cartId: checkoutRequest.cartId } : {}),
-      ...(checkoutRequest?.cartRevision === undefined
+      ...(checkoutRequest.cartId ? { cartId: checkoutRequest.cartId } : {}),
+      ...(checkoutRequest.cartRevision === undefined
         ? {}
         : { expectedRevision: checkoutRequest.cartRevision })
     } satisfies CheckoutCartOwner;
   }
 
-  const context = checkoutRequest
-    ? await getGuestCartReadContext(request)
-    : await getGuestCartSessionContext(request);
+  const context = await getGuestCartReadContext(request);
   if (
     !context ||
-    (checkoutRequest?.cartId && checkoutRequest.cartId !== context.cartId)
+    (checkoutRequest.cartId && checkoutRequest.cartId !== context.cartId)
   ) {
     return null;
   }
@@ -248,7 +246,7 @@ async function resolveCheckoutOwner(
   return {
     cartId: context.cartId,
     sessionId: context.sessionId,
-    ...(checkoutRequest?.cartRevision === undefined
+    ...(checkoutRequest.cartRevision === undefined
       ? {}
       : { expectedRevision: checkoutRequest.cartRevision })
   } satisfies CheckoutCartOwner;
@@ -538,6 +536,7 @@ export function createPaymentsPlugin(
       async (request, reply) => {
         const observer = observerFactory(request.log);
         const authMode = request.auth ? "authenticated" : "guest";
+        reply.header("cache-control", "private, no-store");
         const { error, value } = checkoutSessionParamsSchema.validate(
           request.params,
           { allowUnknown: false, stripUnknown: false },
@@ -551,7 +550,10 @@ export function createPaymentsPlugin(
           });
         }
 
-        const owner = await resolveCheckoutOwner(request);
+        const sessionId = request.auth ? null : getGuestSessionId(request);
+        const owner = request.auth
+          ? { authSubject: request.auth.userId }
+          : sessionId ? { sessionId } : null;
         if (!owner) {
           observeSafely(observer, "warn", "checkout.status.denied", {
             authMode,

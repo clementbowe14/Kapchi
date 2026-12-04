@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
+import cookie from "@fastify/cookie";
+import fastify from "fastify";
 import type { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadBackendEnvironment } from "../../config/load-environment.js";
@@ -6,6 +8,8 @@ import { CheckoutRepository } from "./checkout-repository.js";
 import { CheckoutService } from "./checkout-service.js";
 import type { CheckoutProviderSession } from "./checkout-provider.js";
 import { snapshotForInsertion } from "../policies/policy-contract.js";
+import { authPlugin } from "../auth/index.js";
+import { createPaymentsPlugin } from "./plugin.js";
 
 loadBackendEnvironment();
 
@@ -48,7 +52,8 @@ integrationDescribe("CheckoutRepository against PostgreSQL", () => {
     const sessionId = `integration_${randomUUID()}`;
     const guestHash = createHash("sha256").update(sessionId).digest("hex");
     const binding = {
-      orderId, publicOrderNumber: `RESUME-${orderId}`, sessionId: `cs_test_${orderId}`
+      orderId, publicOrderNumber: `RESUME-${orderId}`,
+      sessionId: `cs_test_${orderId.replaceAll("-", "")}`
     };
     const policy = snapshotForInsertion();
     const owner = { cartId, sessionId, expectedRevision: 7 };
@@ -192,6 +197,33 @@ integrationDescribe("CheckoutRepository against PostgreSQL", () => {
     expect(createSession).not.toHaveBeenCalled();
     const orders = await pool.query("select id from orders where cart_id = $1", [cartId]);
     expect(orders.rows).toEqual([{ id: orderId }]);
+
+    const newerCartId = randomUUID();
+    cartIds.push(newerCartId);
+    await pool.query(
+      `insert into carts (id, guest_token_hash, status, expires_at, created_at)
+       values ($1, $2, 'checkout_started', now() + interval '1 hour', now() + interval '1 minute')`,
+      [newerCartId, guestHash],
+    );
+    const app = fastify();
+    try {
+      await app.register(cookie);
+      await app.register(authPlugin);
+      app.decorate("pg", pool);
+      await app.register(createPaymentsPlugin({
+        checkoutRepositoryFactory: () => repository,
+        stripeClientFactory: () => ({ webhooks: {} }) as never
+      }), { prefix: "/payments" });
+      const url = `/payments/checkout-sessions/${binding.sessionId}/status`;
+      const status = await app.inject({ url, cookies: { session_id: sessionId } });
+      expect(status.statusCode).toBe(200);
+      expect(status.json()).toMatchObject({ orderId, paymentStatus: "paid" });
+      const denied = await app.inject({ url, cookies: { session_id: `foreign_${randomUUID()}` } });
+      expect(denied.statusCode).toBe(404);
+      expect(denied.json()).toMatchObject({ error: "CHECKOUT_NOT_FOUND" });
+    } finally {
+      await app.close();
+    }
   });
 
   it("persists one event for concurrent deterministic failures", async () => {

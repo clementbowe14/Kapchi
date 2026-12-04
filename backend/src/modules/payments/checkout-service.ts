@@ -23,6 +23,7 @@ import type {
   PolicyAssertion,
   CheckoutResult,
   CheckoutStatus,
+  CheckoutStatusOwner,
   GuestCheckoutBinding,
   GuestCheckoutOwner,
   PreparedCheckout
@@ -42,7 +43,7 @@ export interface CheckoutRepositoryPort {
   findGuestCheckoutBinding(owner: GuestCheckoutOwner): Promise<GuestCheckoutBinding | null>;
   canResumeGuestCheckout(owner: GuestCheckoutOwner, binding: GuestCheckoutBinding): Promise<boolean>;
   getCheckoutStatus(
-    context: CheckoutCartOwner,
+    context: CheckoutStatusOwner,
     checkoutSessionId: string,
   ): Promise<CheckoutStatus | null>;
   prepareCheckout(

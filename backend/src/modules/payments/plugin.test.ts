@@ -927,9 +927,8 @@ describe("paymentsPlugin Stripe webhooks", () => {
     await app.close();
   });
 
-  it("authorizes guest status through the durable cookie cart owner", async () => {
+  it("passes the exact requested session and validated guest cookie for status", async () => {
     const sessionId = "valid_session_id_abcdefghijklmnopqrstuvwxyz123456789";
-    const cartId = "53fcaccc-1baa-4072-abbb-c51d20f3588b";
     const getCheckoutStatus = vi.fn(async () => ({
       orderId: "2db9f8e1-d0f0-4b39-b521-1ab59db038c8",
       paymentStatus: "checkout_started",
@@ -948,7 +947,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     };
     const pool = {
       connect: vi.fn(),
-      query: vi.fn(async () => ({ rows: [{ id: cartId }] }))
+      query: vi.fn()
     } as unknown as Pool;
     const app = fastify({ logger: false });
     await app.register(cookie);
@@ -972,10 +971,12 @@ describe("paymentsPlugin Stripe webhooks", () => {
     });
 
     expect(response.statusCode).toBe(200);
+    expect(response.headers["cache-control"]).toBe("private, no-store");
     expect(getCheckoutStatus).toHaveBeenCalledWith(
-      { cartId, sessionId },
+      { sessionId },
       "cs_test_guest",
     );
+    expect(pool.query).not.toHaveBeenCalled();
     await app.close();
   });
 
