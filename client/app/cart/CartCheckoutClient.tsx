@@ -47,6 +47,7 @@ type CheckoutPhase = "idle" | "submitting" | "redirecting";
 
 type CheckoutNotice = {
   message: string;
+  resume: boolean;
   retryable: boolean;
 };
 
@@ -164,7 +165,8 @@ function CartLineCard({
   updateError: string;
   updating: boolean;
 }) {
-  const issue = getCartLineIssue(cart, line);
+  const checkoutPending = isGuest && cart.checkoutPending === true;
+  const issue = checkoutPending ? null : getCartLineIssue(cart, line);
   const customization = [
     line.customizationSummary.line1
       ? { label: "Line 1", value: line.customizationSummary.line1 }
@@ -186,7 +188,7 @@ function CartLineCard({
             <h3 className="break-words text-lg font-semibold text-slate-950">
               {line.title}
             </h3>
-            <StatusBadge status={line.validationStatus} />
+            {!checkoutPending ? <StatusBadge status={line.validationStatus} /> : null}
           </div>
           <p className="text-sm text-slate-500">
             {formatCheckoutMoney(line.unitAmountCents, line.currency)} each
@@ -235,11 +237,11 @@ function CartLineCard({
             {line.productionEstimate.priorityLabel}. {line.productionEstimate.qualifier}
           </p>
         </section>
-      ) : (
+      ) : !checkoutPending ? (
         <p className="mt-4 text-sm text-amber-800" role="alert">
           Choose this item again to add a production estimate before checkout.
         </p>
-      )}
+      ) : null}
 
       {issue ? (
         <div
@@ -256,7 +258,9 @@ function CartLineCard({
         </div>
       ) : null}
 
-      {isGuest ? (
+      {checkoutPending ? (
+        <p className="mt-4 text-sm text-slate-700">Quantity: {line.quantity}</p>
+      ) : isGuest ? (
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <div
             aria-label={`Quantity for ${line.title}`}
@@ -361,6 +365,11 @@ export function CartCheckoutClient({
   const policyCheckboxRef = useRef<HTMLInputElement>(null);
 
   const accountEmail = user?.primaryEmailAddress?.emailAddress?.trim() ?? "";
+  const checkoutPending = !signedIn && cart?.checkoutPending === true;
+  const needsPolicyBundle = signedIn || (cart !== null && !checkoutPending);
+  const visibleCheckoutNotice = checkoutNotice?.resume === checkoutPending
+    ? checkoutNotice
+    : null;
 
   const commitCart = useCallback((nextCart: CartView, generation: number) => {
     if (
@@ -382,6 +391,7 @@ export function CartCheckoutClient({
     cartRevision.current = 0;
     setCart(EMPTY_CART);
     setCartPhase("empty");
+    setCheckoutNotice((notice) => notice?.resume ? null : notice);
     publishCartInvalidation();
   }, []);
 
@@ -408,22 +418,27 @@ export function CartCheckoutClient({
   }, []);
 
   useEffect(() => {
-    void loadPolicyBundle();
-  }, [loadPolicyBundle]);
+    if (needsPolicyBundle) void loadPolicyBundle();
+  }, [loadPolicyBundle, needsPolicyBundle]);
 
-  const loadCart = useCallback(async () => {
+  const loadCart = useCallback(async (
+    refreshGuestSnapshot = false,
+    pendingNotice: CheckoutNotice | null = null,
+  ) => {
     if (!authLoaded) {
       setCartPhase("auth_loading");
       return;
     }
 
     const ownerKey = signedIn ? `account:${userId ?? "unknown"}` : "guest";
-    if (cartOwner.current !== ownerKey) {
+    // A settled guest cart can be replaced by a different cart with a lower revision.
+    if (cartOwner.current !== ownerKey || refreshGuestSnapshot) {
       cartOwner.current = ownerKey;
       cartGeneration.current += 1;
       cartRevision.current = -1;
       setCart(null);
     }
+    if (refreshGuestSnapshot) setCheckoutNotice(pendingNotice);
 
     const sequence = ++loadSequence.current;
     const generation = cartGeneration.current;
@@ -502,7 +517,9 @@ export function CartCheckoutClient({
         return;
       }
 
-      commitCart(loadedCart, generation);
+      if (commitCart(loadedCart, generation) && !loadedCart.checkoutPending) {
+        setCheckoutNotice((notice) => notice?.resume ? null : notice);
+      }
     } catch (error) {
       if (sequence !== loadSequence.current) {
         return;
@@ -540,18 +557,32 @@ export function CartCheckoutClient({
   }, [loadCart]);
 
   useEffect(() => {
-    if (checkoutNotice) {
+    if (signedIn) return;
+
+    const restoreCart = (event: PageTransitionEvent) => {
+      if (event.persisted && checkoutPhase !== "submitting") {
+        submitGuard.current = false;
+        setCheckoutPhase("idle");
+        void loadCart(true);
+      }
+    };
+    window.addEventListener("pageshow", restoreCart);
+    return () => window.removeEventListener("pageshow", restoreCart);
+  }, [checkoutPhase, loadCart, signedIn]);
+
+  useEffect(() => {
+    if (visibleCheckoutNotice) {
       checkoutNoticeRef.current?.focus();
     }
-  }, [checkoutNotice]);
+  }, [visibleCheckoutNotice]);
 
   const needsReview = useMemo(
-    () => Boolean(cart && cartNeedsReview(cart)),
-    [cart],
+    () => !checkoutPending && Boolean(cart && cartNeedsReview(cart)),
+    [cart, checkoutPending],
   );
 
   async function removeItem(cartItemId: string) {
-    if (signedIn || removingId || updatingId) {
+    if (signedIn || checkoutPending || removingId || updatingId) {
       return;
     }
 
@@ -596,7 +627,7 @@ export function CartCheckoutClient({
   }
 
   async function updateItemQuantity(line: CartLine, quantity: number) {
-    if (signedIn || removingId || updatingId) {
+    if (signedIn || checkoutPending || removingId || updatingId) {
       return;
     }
 
@@ -650,55 +681,75 @@ export function CartCheckoutClient({
       !cart ||
       cart.totalQuantity === 0 ||
       needsReview ||
+      (checkoutPending && visibleCheckoutNotice?.retryable === false) ||
       Boolean(removingId) ||
       Boolean(updatingId)
     ) {
       return;
     }
 
+    const cartAssertion = { cartId: cart.cartId, cartRevision: cart.revision };
+    let body;
+    if (checkoutPending) {
+      body = { resume: true, ...cartAssertion };
+    } else {
+      const errors = validateCheckoutContact({
+        customerEmail: email,
+        customerPhone: phone,
+        isSignedIn: signedIn,
+        preferredContactMethod,
+      });
+
+      if (errors.email || errors.phone) {
+        setFieldErrors(errors);
+        setCheckoutNotice(null);
+        window.setTimeout(() => {
+          if (errors.email) {
+            emailInputRef.current?.focus();
+          } else {
+            phoneInputRef.current?.focus();
+          }
+        }, 0);
+        return;
+      }
+
+      if (!policyBundle) {
+        setPolicyLoadError("We could not load the checkout policies. Retry before continuing to payment.");
+        return;
+      }
+
+      if (!policyAsserted) {
+        setPolicyAssertionError("Agree to the Terms of Sale and acknowledge the Returns and Personalized Goods Policy before continuing.");
+        setCheckoutNotice(null);
+        window.setTimeout(() => policyCheckboxRef.current?.focus(), 0);
+        return;
+      }
+
+      body = {
+        ...(cart.cartId ? cartAssertion : {}),
+        customerEmail: email.trim(),
+        customerPhone: phone.trim() || null,
+        preferredContactMethod,
+        policyAssertion: {
+          bundleVersion: policyBundle.bundleVersion,
+          returnsAcknowledged: true,
+          termsAgreed: true,
+        },
+      };
+      setFieldErrors({});
+      setPolicyAssertionError("");
+    }
+
     submitGuard.current = true;
-    const errors = validateCheckoutContact({
-      customerEmail: email,
-      customerPhone: phone,
-      isSignedIn: signedIn,
-      preferredContactMethod,
-    });
-
-    if (errors.email || errors.phone) {
-      setFieldErrors(errors);
-      setCheckoutNotice(null);
-      submitGuard.current = false;
-      window.setTimeout(() => {
-        if (errors.email) {
-          emailInputRef.current?.focus();
-        } else {
-          phoneInputRef.current?.focus();
-        }
-      }, 0);
-      return;
-    }
-
-    if (!policyBundle) {
-      submitGuard.current = false;
-      setPolicyLoadError("We could not load the checkout policies. Retry before continuing to payment.");
-      return;
-    }
-
-    if (!policyAsserted) {
-      setPolicyAssertionError("Agree to the Terms of Sale and acknowledge the Returns and Personalized Goods Policy before continuing.");
-      setCheckoutNotice(null);
-      submitGuard.current = false;
-      window.setTimeout(() => policyCheckboxRef.current?.focus(), 0);
-      return;
-    }
-
-    setFieldErrors({});
-    setPolicyAssertionError("");
     setCheckoutNotice(null);
     setCheckoutPhase("submitting");
     let redirecting = false;
 
     try {
+      if (checkoutPending && !cart.cartId) {
+        throw new CheckoutApiError("CHECKOUT_RESUME_UNAVAILABLE", 409, "Missing cart ID.");
+      }
+
       let headers: HeadersInit = { "Content-Type": "application/json" };
       if (signedIn) {
         const token = await getToken();
@@ -718,19 +769,7 @@ export function CartCheckoutClient({
       const response = await fetchWithTimeout(
         buildApiUrl("/payments/checkout-sessions"),
         {
-          body: JSON.stringify({
-            ...(cart.cartId
-              ? { cartId: cart.cartId, cartRevision: cart.revision }
-              : {}),
-            customerEmail: email.trim(),
-            customerPhone: phone.trim() || null,
-            preferredContactMethod,
-            policyAssertion: {
-              bundleVersion: policyBundle.bundleVersion,
-              returnsAcknowledged: true,
-              termsAgreed: true,
-            },
-          }),
+          body: JSON.stringify(body),
           credentials: "include",
           headers,
           method: "POST",
@@ -758,6 +797,49 @@ export function CartCheckoutClient({
     } catch (error) {
       if (
         error instanceof CheckoutApiError &&
+        error.code === "CHECKOUT_ALREADY_COMPLETE"
+      ) {
+        const token = recoveryToken(error.responseBody);
+        if (token) {
+          redirecting = true;
+          setCheckoutPhase("redirecting");
+          redirectToConfirmation(
+            `/checkout/confirmation?checkout_session_id=${encodeURIComponent(token)}`,
+          );
+          return;
+        }
+      }
+
+      if (checkoutPending) {
+        const retryable = isRetryableCheckoutError(error);
+        setCheckoutNotice({
+          message: retryable
+            ? "We couldn't resume secure checkout. Try again."
+            : error instanceof CheckoutApiError && error.status === 404
+              ? "We couldn't resume this checkout. Refresh your cart to check its status."
+              : checkoutErrorMessage(error),
+          resume: true,
+          retryable,
+        });
+        return;
+      }
+
+      if (
+        !signedIn &&
+        error instanceof CheckoutApiError &&
+        error.status === 409 &&
+        error.code === "CHECKOUT_RESUME_UNAVAILABLE"
+      ) {
+        await loadCart(true, {
+          message: checkoutErrorMessage(error),
+          resume: true,
+          retryable: false,
+        });
+        return;
+      }
+
+      if (
+        error instanceof CheckoutApiError &&
         error.code === "CART_NEEDS_REVIEW"
       ) {
         await loadCart();
@@ -782,23 +864,9 @@ export function CartCheckoutClient({
         clearMissingCart();
       }
 
-      if (
-        error instanceof CheckoutApiError &&
-        error.code === "CHECKOUT_ALREADY_COMPLETE"
-      ) {
-        const token = recoveryToken(error.responseBody);
-        if (token) {
-          redirecting = true;
-          setCheckoutPhase("redirecting");
-          redirectToConfirmation(
-            `/checkout/confirmation?checkout_session_id=${encodeURIComponent(token)}`,
-          );
-          return;
-        }
-      }
-
       setCheckoutNotice({
         message: checkoutErrorMessage(error),
+        resume: false,
         retryable: isRetryableCheckoutError(error),
       });
     } finally {
@@ -842,8 +910,9 @@ export function CartCheckoutClient({
           Review and checkout
         </h1>
         <p className="max-w-2xl text-base leading-7 text-slate-600">
-          Confirm each item and tell us how to contact you before continuing to
-          secure payment.
+          {checkoutPending
+            ? "Your cart is read-only while checkout is pending."
+            : "Confirm each item and tell us how to contact you before continuing to secure payment."}
         </p>
       </header>
 
@@ -906,7 +975,8 @@ export function CartCheckoutClient({
               </div>
               <button
                 className="min-h-11 rounded-lg px-3 text-sm font-semibold text-[#8f734f] underline decoration-[#b49872]/40 underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#b49872]"
-                onClick={() => void loadCart()}
+                disabled={checkoutPending && checkoutPhase !== "idle"}
+                onClick={() => void loadCart(checkoutPending)}
                 type="button"
               >
                 Refresh cart
@@ -972,6 +1042,7 @@ export function CartCheckoutClient({
                 </p>
               </div>
 
+              {!checkoutPending && <>
               <div className="space-y-2">
                 <label
                   className="block text-sm font-semibold text-slate-700"
@@ -1119,22 +1190,23 @@ export function CartCheckoutClient({
                   </div>
                 )}
               </section>
+              </>}
 
-              {checkoutNotice ? (
+              {visibleCheckoutNotice ? (
                 <div
                   className="border-l-4 border-rose-400 bg-rose-50 px-3 py-3 text-sm leading-6 text-rose-800 outline-none"
                   ref={checkoutNoticeRef}
                   role="alert"
                   tabIndex={-1}
                 >
-                  <p>{checkoutNotice.message}</p>
-                  {checkoutNotice.retryable ? (
+                  <p>{visibleCheckoutNotice.message}</p>
+                  {visibleCheckoutNotice.retryable ? (
                     <button
                       className="mt-2 min-h-10 font-semibold underline underline-offset-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-rose-500"
                       disabled={Boolean(removingId) || Boolean(updatingId)}
                       type="submit"
                     >
-                      Try checkout again
+                      {checkoutPending ? "Try resume again" : "Try checkout again"}
                     </button>
                   ) : null}
                 </div>
@@ -1143,20 +1215,20 @@ export function CartCheckoutClient({
               <button
                 className="flex min-h-12 w-full items-center justify-center rounded-lg bg-[#b49872] px-5 text-base font-semibold text-white transition hover:bg-[#a1845f] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#b49872] focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-300"
                 disabled={
-                  needsReview ||
                   checkoutPhase !== "idle" ||
-                  policyLoading ||
-                  !policyBundle ||
+                  (checkoutPending
+                    ? visibleCheckoutNotice?.retryable === false
+                    : needsReview || policyLoading || !policyBundle) ||
                   Boolean(removingId) ||
                   Boolean(updatingId)
                 }
                 type="submit"
               >
                 {checkoutPhase === "submitting"
-                  ? "Starting checkout"
+                  ? (checkoutPending ? "Resuming checkout" : "Starting checkout")
                   : checkoutPhase === "redirecting"
                     ? "Opening secure checkout"
-                    : "Continue to secure checkout"}
+                    : (checkoutPending ? "Resume secure checkout" : "Continue to secure checkout")}
               </button>
 
               <p className="text-center text-xs leading-5 text-slate-500">

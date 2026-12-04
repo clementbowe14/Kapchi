@@ -6,8 +6,11 @@ import type {
 
 export type { CustomerPolicySnapshot, PolicyAssertion };
 
+export type GuestCheckoutOwner = GuestCartContext & { expectedRevision?: number };
+export type CheckoutStatusOwner = { authSubject: string } | { sessionId: string };
+
 export type CheckoutCartOwner =
-  | (GuestCartContext & { expectedRevision?: number })
+  | GuestCheckoutOwner
   | {
       authSubject: string;
       cartId?: string;
@@ -60,6 +63,12 @@ export type CheckoutResult = {
   paymentStatus: "checkout_started";
   publicOrderNumber: string;
   url: string;
+};
+
+export type GuestCheckoutBinding = {
+  orderId: string;
+  publicOrderNumber: string;
+  sessionId: string;
 };
 
 export type CheckoutStatus = {

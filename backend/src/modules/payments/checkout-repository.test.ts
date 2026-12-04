@@ -53,6 +53,7 @@ const context = {
   cartId: ids.cart,
   sessionId: "valid_session_id_abcdefghijklmnopqrstuvwxyz123456789"
 };
+const accountContext = { cartId: ids.cart, authSubject: "user_clerk_123" };
 const contact = {
   customerEmail: "customer@example.com",
   customerPhone: null,
@@ -802,7 +803,7 @@ describe("CheckoutRepository", () => {
     });
 
     const result = await new CheckoutRepository(pool).prepareCheckout(
-      context,
+      accountContext,
       contact,
       { ...policyAssertion, bundleVersion: "2026-10-01.1" },
     );
@@ -869,7 +870,7 @@ describe("CheckoutRepository", () => {
     });
 
     const result = await new CheckoutRepository(pool).prepareCheckout(
-      context,
+      accountContext,
       contact,
       policyAssertion,
     );
@@ -920,7 +921,7 @@ describe("CheckoutRepository", () => {
     });
 
     await expect(
-      new CheckoutRepository(pool).prepareCheckout(context, contact, {
+      new CheckoutRepository(pool).prepareCheckout(accountContext, contact, {
         ...policyAssertion,
         bundleVersion: "2026-10-01.1"
       }),
@@ -966,7 +967,7 @@ describe("CheckoutRepository", () => {
 
     await expect(
       new CheckoutRepository(pool).prepareCheckout(
-        context,
+        accountContext,
         contact,
         policyAssertion,
       ),
@@ -975,6 +976,19 @@ describe("CheckoutRepository", () => {
       query.mock.calls.some(([sql]) => String(sql).includes("from order_items")),
     ).toBe(false);
     expect(query.mock.calls.at(-1)?.[0]).toBe("rollback");
+  });
+
+  it("redirects a pending guest cart to retrieval before materializing or editing anything", async () => {
+    const { pool, query } = createPool((sql) => ({
+      rows: sql.includes("from carts") ? [{ ...cartRow(), status: "checkout_started" }] : []
+    }));
+    await expect(
+      new CheckoutRepository(pool).prepareCheckout(context, contact, policyAssertion),
+    ).rejects.toMatchObject({ name: "GuestCheckoutResumeRequiredError" });
+
+    expect(query.mock.calls.map(([sql]) => sql)).toEqual([
+      "begin", expect.stringContaining("for update"), "rollback"
+    ]);
   });
 
   it("loads status only through authenticated Clerk ownership", async () => {
@@ -1012,25 +1026,21 @@ describe("CheckoutRepository", () => {
     ]);
   });
 
-  it("loads guest status only through the cart and hashed cookie", async () => {
+  it("loads guest status through the exact Stripe session and hashed cookie", async () => {
     const query = vi.fn(async (_sql: string, _values: unknown[] = []) => ({
       rows: []
     }));
     const pool = { connect: vi.fn(), query } as unknown as Pool;
 
     const status = await new CheckoutRepository(pool).getCheckoutStatus(
-      context,
+      { sessionId: context.sessionId },
       "cs_test_guest",
     );
 
     expect(status).toBeNull();
-    expect(String(query.mock.calls[0][0])).toContain("c.guest_token_hash = $3");
-    expect(query.mock.calls[0][1]?.slice(0, 2)).toEqual([
-      "cs_test_guest",
-      ids.cart
-    ]);
-    expect(query.mock.calls[0][1]?.[2]).not.toBe(context.sessionId);
-    expect(String(query.mock.calls[0][1]?.[2])).toHaveLength(64);
+    expect(String(query.mock.calls[0][0])).toContain("o.stripe_checkout_session_id = $1");
+    expect(String(query.mock.calls[0][0])).toContain("c.guest_token_hash = $2");
+    expect(query.mock.calls[0][1]).toEqual(["cs_test_guest", expect.stringMatching(/^[a-f0-9]{64}$/)]);
   });
 
   it("retires a terminal provider session and reactivates its eligible cart", async () => {

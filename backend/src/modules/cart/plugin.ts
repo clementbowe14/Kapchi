@@ -13,8 +13,10 @@ import type { AuthContext } from "../../types/auth.js";
 import { authMiddleware, requireAuth } from "../auth/index.js";
 import {
   GUEST_SESSION_COOKIE,
+  createGuestCartContext,
   getGuestCartClaimContext,
   getGuestCartContext,
+  getGuestCartReadContext,
   getOrCreateGuestCartContext,
   type GuestCartContext
 } from "./guest-session.js";
@@ -63,6 +65,7 @@ const cartItemParamsSchema = Joi.object({
 type CartViewResult = {
   cartId?: string;
   cartItemId?: string;
+  checkoutPending?: true;
   items: unknown[];
   lineItemCount?: number;
   revision?: number;
@@ -343,14 +346,24 @@ export function createCartPlugin(dependencies: CartPluginDependencies = {}) {
       const startedAt = observer.start();
       const service = servicesFor(request.log).cart;
 
+      if (!request.auth) {
+        reply.header("Cache-Control", "private, no-store");
+      }
+
       try {
         const result = request.auth
           ? await service.getAuthenticatedCart(request.auth.userId)
           : await service.getGuestCart(
-              await getOrCreateGuestCartContext(request, reply),
+              (await getGuestCartReadContext(request)) ??
+                (await createGuestCartContext(request, reply)),
             );
         completed(observer, "cart.read.completed", "read", actor, result, startedAt);
-        return publicCartView(result);
+        return {
+          ...publicCartView(result),
+          ...(!request.auth && result.checkoutPending === true
+            ? { checkoutPending: true }
+            : {})
+        };
       } catch (error) {
         const apiError = cartApiError(error);
         if (apiError) {
@@ -378,7 +391,8 @@ export function createCartPlugin(dependencies: CartPluginDependencies = {}) {
           if (request.auth) {
             result = await service.getAuthenticatedCartSummary(request.auth.userId);
           } else {
-            const context = await getGuestCartContext(request);
+            reply.header("Cache-Control", "private, no-store");
+            const context = await getGuestCartReadContext(request);
             result = context
               ? await service.getGuestCartSummary(context)
               : EMPTY_CART_SUMMARY;
@@ -416,10 +430,10 @@ export function createCartPlugin(dependencies: CartPluginDependencies = {}) {
         const service = servicesFor(request.log).claim;
 
         try {
-          const guestContext = await getGuestCartClaimContext(request);
+          const { guestContext, preserveCookie } = await getGuestCartClaimContext(request);
           const result = await service.claim(request.auth, guestContext);
 
-          if (request.cookies[GUEST_SESSION_COOKIE]) {
+          if (!preserveCookie && request.cookies[GUEST_SESSION_COOKIE]) {
             reply.clearCookie(GUEST_SESSION_COOKIE, { path: "/" });
           }
           completed(

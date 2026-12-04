@@ -79,9 +79,31 @@ jobs:
           npm run db:migrate:apply
           npm test -- \
             src/modules/payments/success-state.database.integration.test.ts \
+            src/modules/payments/checkout-repository.database.integration.test.ts \
             src/database/checkout-replay-permissions.database.integration.test.ts \
+            src/modules/cart/guest-checkout.database.integration.test.ts \
+            src/modules/cart/guest-session.test.ts \
+            src/modules/cart/plugin.test.ts \
+            src/modules/payments/checkout-service.test.ts \
+            src/modules/payments/checkout-repository.test.ts \
             src/modules/payments/plugin.test.ts \
             src/modules/orders/plugin.test.ts
+
+  guest-checkout-storefront:
+    name: Verify guest checkout storefront
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - run: npm ci
+      - run: npm test -- app/cart/CartCheckoutClient.test.tsx lib/checkout.test.ts
 
   secrets:
     name: Gitleaks tracked tree and pull-request history

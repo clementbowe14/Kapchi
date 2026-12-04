@@ -16,6 +16,7 @@ export type CartItemInput = {
 
 export type GuestCartView = {
   cartId: string;
+  checkoutPending?: true;
   expiresAt: Date | string;
   items: GuestCartDisplayItem[];
   lineItemCount: number;

@@ -2,7 +2,9 @@ import { safeErrorDetails } from "../../observability/safe-error.js";
 import {
   CheckoutAlreadyCompleteError,
   CheckoutCatalogUnavailableError,
-  CheckoutProviderError
+  CheckoutProviderError,
+  CheckoutResumeUnavailableError,
+  GuestCheckoutResumeRequiredError
 } from "./checkout-errors.js";
 import type {
   CheckoutEventFields,
@@ -21,6 +23,9 @@ import type {
   PolicyAssertion,
   CheckoutResult,
   CheckoutStatus,
+  CheckoutStatusOwner,
+  GuestCheckoutBinding,
+  GuestCheckoutOwner,
   PreparedCheckout
 } from "./checkout-types.js";
 
@@ -35,8 +40,10 @@ export interface CheckoutRepositoryPort {
   ): Promise<void>;
   markCatalogUnavailable(orderId: string): Promise<CatalogUnavailableDisposition>;
   markProviderFailure(orderId: string): Promise<void>;
+  findGuestCheckoutBinding(owner: GuestCheckoutOwner): Promise<GuestCheckoutBinding | null>;
+  canResumeGuestCheckout(owner: GuestCheckoutOwner, binding: GuestCheckoutBinding): Promise<boolean>;
   getCheckoutStatus(
-    context: CheckoutCartOwner,
+    context: CheckoutStatusOwner,
     checkoutSessionId: string,
   ): Promise<CheckoutStatus | null>;
   prepareCheckout(
@@ -92,6 +99,19 @@ function sessionDisposition(session: CheckoutProviderSession, now: Date) {
   return "unusable" as const;
 }
 
+function payableGuestSessionUrl(session: CheckoutProviderSession, now: Date) {
+  if (session.status !== "open" || session.paymentStatus !== "unpaid" ||
+      !session.expiresAt || !(session.expiresAt > now) || !session.url) return null;
+
+  try {
+    const url = new URL(session.url);
+    return url.origin === "https://checkout.stripe.com" && !url.username && !url.password
+      ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function successUrlWithSessionId(successUrl: string) {
   if (successUrl.includes("{CHECKOUT_SESSION_ID}")) {
     return successUrl;
@@ -131,7 +151,15 @@ export class CheckoutService {
     contact: CheckoutContact,
     policyAssertion: PolicyAssertion,
   ): Promise<CheckoutResult> {
-    let prepared = await this.prepareCheckout(context, contact, policyAssertion);
+    let prepared;
+    try {
+      prepared = await this.prepareCheckout(context, contact, policyAssertion);
+    } catch (error) {
+      if (error instanceof GuestCheckoutResumeRequiredError && "sessionId" in context) {
+        return this.resumeGuestCheckout(context);
+      }
+      throw error;
+    }
     let session = await this.requestProviderSession(prepared);
     let disposition = sessionDisposition(session, this.clock.now());
 
@@ -157,6 +185,12 @@ export class CheckoutService {
         orderId: prepared.orderId,
         publicOrderNumber: prepared.publicOrderNumber
       });
+    }
+
+    if ("sessionId" in context && !payableGuestSessionUrl(session, this.clock.now())) {
+      // An unusable response is not proof that the provider cannot accept payment.
+      await this.finalize(prepared.orderId, session);
+      throw new CheckoutResumeUnavailableError();
     }
 
     if (disposition === "expired" || disposition === "unusable") {
@@ -204,6 +238,45 @@ export class CheckoutService {
     };
   }
 
+  async resumeGuestCheckout(owner: GuestCheckoutOwner): Promise<CheckoutResult> {
+    const binding = await this.repository.findGuestCheckoutBinding(owner);
+    if (!binding) throw new CheckoutResumeUnavailableError();
+
+    let session: CheckoutProviderSession;
+    try {
+      session = await this.provider.retrieveSession(binding.sessionId);
+    } catch (error) {
+      this.observe("error", "checkout.provider.failed", {
+        ...safeErrorDetails(error), orderId: binding.orderId, providerOperation: "retrieve"
+      });
+      throw new CheckoutProviderError();
+    }
+
+    if (session.id !== binding.sessionId) throw new CheckoutResumeUnavailableError();
+    if (sessionDisposition(session, this.clock.now()) === "complete") {
+      throw new CheckoutAlreadyCompleteError({
+        checkoutSessionId: binding.sessionId,
+        orderId: binding.orderId,
+        publicOrderNumber: binding.publicOrderNumber
+      });
+    }
+
+    const url = payableGuestSessionUrl(session, this.clock.now());
+    if (!url || !await this.repository.canResumeGuestCheckout(owner, binding)) {
+      throw new CheckoutResumeUnavailableError();
+    }
+    this.observe("info", "checkout.provider.session_reused", {
+      authMode: "guest", disposition: "reusable", orderId: binding.orderId, providerOperation: "retrieve"
+    });
+    return {
+      checkoutSessionId: binding.sessionId,
+      orderId: binding.orderId,
+      paymentStatus: "checkout_started",
+      publicOrderNumber: binding.publicOrderNumber,
+      url
+    };
+  }
+
   private async prepareCheckout(
     context: CheckoutCartOwner,
     contact: CheckoutContact,
@@ -242,6 +315,7 @@ export class CheckoutService {
       );
       return prepared;
     } catch (error) {
+      if (error instanceof GuestCheckoutResumeRequiredError) throw error;
       this.observe("error", "checkout.preparation.failed", {
         ...safeErrorDetails(error),
         operation: "prepare"
