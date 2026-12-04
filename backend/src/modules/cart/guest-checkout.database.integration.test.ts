@@ -267,7 +267,7 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
     }
     await pool.query("update orders set payment_status = 'checkout_started' where id = $1", [pending]);
     await pool.query("update carts set expires_at = now() - interval '1 minute' where id = $1", [cartId]);
-    await expectUnavailable(true); // The order can still be pending, but the cart is not displayable.
+    await expectUnavailable(false); // An expired cart cannot be displayed or resumed.
     expect(cache.get).not.toHaveBeenCalled();
     expect(cache.setEx).not.toHaveBeenCalled();
     const durable = await pool.query("select id from carts where guest_token_hash = $1", [digest(sessionId)]);
@@ -284,6 +284,12 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
       await pool.query("update orders set stripe_checkout_session_id = $2 where id = $1", [
         orderId, checkoutSessionId,
       ]);
+      const cancelledId = randomUUID();
+      await pool.query(
+        `insert into orders (id, public_order_number, cart_id, status, payment_status, cancelled_at)
+         values ($1, $2, $3, 'cancelled', 'failed', now())`,
+        [cancelledId, `CART-${cancelledId}`, cartId],
+      );
       await seedListing();
       cache.get.mockResolvedValue(JSON.stringify({ cartId, createdAt: new Date().toISOString() }));
 
@@ -328,10 +334,17 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
          from carts c join orders o on o.cart_id = c.id where c.guest_token_hash = $1`,
         [digest(sessionId)],
       );
-      expect(original.rows).toEqual([{
-        id: cartId, status: "checkout_started", order_id: orderId,
-        payment_status: paymentStatus, stripe_checkout_session_id: checkoutSessionId,
-      }]);
+      expect(original.rows).toHaveLength(2);
+      expect(original.rows).toEqual(expect.arrayContaining([
+        {
+          id: cartId, status: "checkout_started", order_id: orderId,
+          payment_status: paymentStatus, stripe_checkout_session_id: checkoutSessionId,
+        },
+        {
+          id: cartId, status: "checkout_started", order_id: cancelledId,
+          payment_status: "failed", stripe_checkout_session_id: null,
+        }
+      ]));
     },
   );
 
@@ -357,6 +370,13 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
 
     await expectMutationsBlocked(); // A legacy checkout with no order is ambiguous.
     await seedOrder(unresolvedId, "failed");
+    await expect(readContext(sessionId)).resolves.toMatchObject({
+      cartId: unresolvedId, checkoutStarted: true, checkoutPending: true,
+    });
+    const pendingCart = await app.inject({ url: "/cart", cookies: cookies(sessionId) });
+    expect(pendingCart.statusCode).toBe(200);
+    expect(pendingCart.json()).toMatchObject({ cartId: unresolvedId, checkoutPending: true });
+    expect(pendingCart.headers["set-cookie"]).toBeUndefined();
     await seedCart(sessionId, "active");
     await expectMutationsBlocked(); // A live active cart does not mask an unresolved history.
     expect(cache.get).not.toHaveBeenCalled();
