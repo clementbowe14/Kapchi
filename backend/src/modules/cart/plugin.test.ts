@@ -175,6 +175,11 @@ function createMutationDatabaseMock(deleting = false) {
     if (["begin", "commit", "rollback"].includes(text)) {
       return { rows: [] };
     }
+    if (text.includes("as active_cart_id")) {
+      return {
+        rows: [{ active_cart_id: ids.cart, has_settled_checkout: false, unresolved_checkout: false }]
+      };
+    }
     if (
       text.includes("from carts") &&
       text.includes("guest_token_hash") &&

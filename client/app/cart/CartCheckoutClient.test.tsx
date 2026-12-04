@@ -244,6 +244,49 @@ describe("CartCheckoutClient", () => {
     expect(screen.queryByRole("button", { name: "Resume secure checkout" })).not.toBeInTheDocument();
   });
 
+  it.each([
+    { refreshFails: false },
+    { refreshFails: true },
+  ])("discards the editable cart after a start conflict (refresh fails: $refreshFails)", async ({ refreshFails }) => {
+    const user = userEvent.setup();
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(cartResponse({ revision: 8 })))
+      .mockResolvedValueOnce(jsonResponse({
+        error: "CHECKOUT_RESUME_UNAVAILABLE",
+        message: "private provider details",
+      }, 409));
+    if (refreshFails) fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+    fetchMock.mockResolvedValueOnce(jsonResponse(pendingCartResponse()));
+
+    render(<CartCheckoutClient />);
+    await user.type(await screen.findByLabelText("Email"), "guest@example.com");
+    await user.type(screen.getByLabelText("Phone"), "+15550101010");
+    await acceptPolicies(user);
+    await user.click(screen.getByRole("button", { name: "Continue to secure checkout" }));
+
+    if (refreshFails) {
+      expect(await screen.findByText("Your cart is unavailable")).toBeInTheDocument();
+      expect(screen.queryByText("Graduation Stole")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Remove item" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Continue to secure checkout" })).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Retry cart" }));
+    }
+
+    expect(await screen.findByText("We couldn't resume this checkout. Contact Kapchi support for help.")).toBeInTheDocument();
+    expect(screen.queryByText("private provider details")).not.toBeInTheDocument();
+    expect(screen.getByText("Quantity: 2")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Resume secure checkout" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /quantity|remove item|continue to secure checkout/i })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenNthCalledWith(3, "/api/cart/", expect.objectContaining({
+      cache: "no-store",
+      credentials: "include",
+    }));
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
   it("reloads an active guest cart as pending when browser history restores it after checkout", async () => {
     const user = userEvent.setup();
     const redirectToCheckout = vi.fn();

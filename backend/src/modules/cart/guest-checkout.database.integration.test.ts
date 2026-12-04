@@ -128,14 +128,11 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
     return id;
   }
 
-  it("reads the pending items and summary without replacing the cookie or exposing them to another cookie", async () => {
-    const sessionId = newSession();
-    const cartId = await seedCart(sessionId, "checkout_started");
-    await seedOrder(cartId, "failed");
+  async function seedListing() {
     await pool.query(
       `with listing as (
-         insert into listings (id, slug, title, base_price_cents)
-         values ($1, $1::uuid::text, 'Resume cart test item', 1800) returning id
+         insert into listings (id, slug, title, status, base_price_cents)
+         values ($1, $1::uuid::text, 'Resume cart test item', 'active', 1800) returning id
        ), customization as (
          insert into listing_customization_sets (id, listing_id, customization_set_id)
          select $2, listing.id, cs.id from listing cross join customization_sets cs
@@ -149,6 +146,20 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
        from customization`,
       [listingId, customizationId, variantId],
     );
+    await pool.query(
+      `insert into listing_production_estimate_rules (
+         listing_id, listing_customization_set_id, priority_code, label,
+         minimum_business_days, maximum_business_days, revision
+       ) values ($1, $2, 'standard', 'Standard', 2, 4, 1)`,
+      [listingId, customizationId],
+    );
+  }
+
+  it("reads the pending items and summary without replacing the cookie or exposing them to another cookie", async () => {
+    const sessionId = newSession();
+    const cartId = await seedCart(sessionId, "checkout_started");
+    await seedOrder(cartId, "failed");
+    await seedListing();
     const { rows: [item] } = await pool.query<{ id: string }>(
       `insert into cart_items (
          cart_id, listing_id, listing_customization_set_id, listing_price_variant_id,
@@ -178,6 +189,7 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
       expect(response.headers["set-cookie"]).toBeUndefined();
       expect(response.headers["cache-control"]).toBe("private, no-store");
     }
+    expect(cache.get).not.toHaveBeenCalled();
 
     for (const [method, url, headers, payload, status] of [
       ["POST", "/cart/items", {}, mutation, 409],
@@ -195,6 +207,7 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
     expect(durable.rows).toEqual([{ id: cartId }]);
 
     const foreignSession = newSession();
+    cache.get.mockClear();
     cache.get.mockResolvedValue(JSON.stringify({ cartId, createdAt: new Date().toISOString() }));
     await expect(readContext(foreignSession)).resolves.toBeNull();
     const foreignSummary = await app.inject({ url: "/cart/summary", cookies: cookies(foreignSession) });
@@ -208,6 +221,7 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
     expect(body.items).toEqual([]);
     expect(body).not.toHaveProperty("checkoutPending");
     expect(foreignView.headers["set-cookie"]).toContain("session_id=");
+    expect(cache.get).not.toHaveBeenCalled();
   });
 
   it("prioritizes a live active cart, then fails closed for ineligible checkout carts", async () => {
@@ -223,6 +237,11 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
     expect(active.json().cartId).toBe(activeId);
     expect(active.json()).not.toHaveProperty("checkoutPending");
     expect(active.headers["set-cookie"]).toBeUndefined();
+    const summary = await app.inject({ url: "/cart/summary", cookies: cookies(sessionId) });
+    expect(summary.statusCode).toBe(200);
+    expect(summary.json().cartId).toBe(activeId);
+    expect(cache.get).not.toHaveBeenCalled();
+    expect(cache.setEx).not.toHaveBeenCalled();
     await pool.query("update carts set expires_at = now() - interval '1 minute' where id = $1", [activeId]);
     cache.setEx.mockClear();
 
@@ -249,9 +268,100 @@ integrationDescribe("guest checkout cart routes against PostgreSQL", () => {
     await pool.query("update orders set payment_status = 'checkout_started' where id = $1", [pending]);
     await pool.query("update carts set expires_at = now() - interval '1 minute' where id = $1", [cartId]);
     await expectUnavailable(true); // The order can still be pending, but the cart is not displayable.
+    expect(cache.get).not.toHaveBeenCalled();
     expect(cache.setEx).not.toHaveBeenCalled();
     const durable = await pool.query("select id from carts where guest_token_hash = $1", [digest(sessionId)]);
     expect(durable.rows.map(({ id }) => id).sort()).toEqual([activeId, cartId].sort());
+  });
+
+  it.each(["paid", "partially_refunded", "refunded"])(
+    "preserves a %s checkout cookie through reads and claim, then allows a fresh add",
+    async (paymentStatus) => {
+      const sessionId = newSession();
+      const cartId = await seedCart(sessionId, "checkout_started");
+      const orderId = await seedOrder(cartId, paymentStatus);
+      const checkoutSessionId = `cs_test_${randomUUID().replaceAll("-", "")}`;
+      await pool.query("update orders set stripe_checkout_session_id = $2 where id = $1", [
+        orderId, checkoutSessionId,
+      ]);
+      await seedListing();
+      cache.get.mockResolvedValue(JSON.stringify({ cartId, createdAt: new Date().toISOString() }));
+
+      for (const url of ["/cart", "/cart/summary"]) {
+        const response = await app.inject({ url, cookies: cookies(sessionId) });
+        expect(response.statusCode).toBe(404);
+        expect(response.json()).toMatchObject({ error: "CART_NOT_FOUND" });
+        expect(response.headers["set-cookie"]).toBeUndefined();
+        expect(response.headers["cache-control"]).toBe("private, no-store");
+      }
+
+      const claim = await app.inject({
+        method: "POST", url: "/cart/claim", headers: auth, cookies: cookies(sessionId),
+      });
+      expect(claim.statusCode).toBe(200);
+      expect(claim.json()).toMatchObject({ items: [], revision: 0 });
+      expect(claim.headers["set-cookie"]).toBeUndefined();
+      expect(cache.get).not.toHaveBeenCalled();
+      expect(cache.setEx).not.toHaveBeenCalled();
+      expect(cache.del).not.toHaveBeenCalled();
+
+      const add = await app.inject({
+        method: "POST", url: "/cart/items", payload: mutation, cookies: cookies(sessionId),
+      });
+      const freshSession = /^session_id=([^;]+)/.exec(String(add.headers["set-cookie"]))?.[1];
+      if (freshSession) {
+        const fresh = await pool.query<{ id: string }>(
+          "select id from carts where guest_token_hash = $1", [digest(freshSession)],
+        );
+        cartIds.push(...fresh.rows.map(({ id }) => id));
+      }
+      expect(add.statusCode, add.body).toBe(201);
+      expect(freshSession).toBeDefined();
+      expect(freshSession).not.toBe(sessionId);
+      expect(add.json().cartId).not.toBe(cartId);
+      expect(add.json()).toMatchObject({ lineItemCount: 1, subtotalCents: 1800 });
+      expect(cache.get).not.toHaveBeenCalled();
+      expect(cache.setEx).toHaveBeenCalledOnce();
+
+      const original = await pool.query(
+        `select c.id, c.status, o.id as order_id, o.payment_status, o.stripe_checkout_session_id
+         from carts c join orders o on o.cart_id = c.id where c.guest_token_hash = $1`,
+        [digest(sessionId)],
+      );
+      expect(original.rows).toEqual([{
+        id: cartId, status: "checkout_started", order_id: orderId,
+        payment_status: paymentStatus, stripe_checkout_session_id: checkoutSessionId,
+      }]);
+    },
+  );
+
+  it("blocks add and claim if any older checkout for the cookie is unresolved", async () => {
+    const sessionId = newSession();
+    const unresolvedId = await seedCart(sessionId, "checkout_started");
+    const settledId = await seedCart(sessionId, "checkout_started");
+    await seedOrder(settledId, "paid");
+    await pool.query("update carts set created_at = now() + interval '1 minute' where id = $1", [settledId]);
+
+    async function expectMutationsBlocked() {
+      const add = await app.inject({
+        method: "POST", url: "/cart/items", payload: mutation, cookies: cookies(sessionId),
+      });
+      const claim = await app.inject({
+        method: "POST", url: "/cart/claim", headers: auth, cookies: cookies(sessionId),
+      });
+      for (const response of [add, claim]) {
+        expect(response.statusCode).toBe(409);
+        expect(response.headers["set-cookie"]).toBeUndefined();
+      }
+    }
+
+    await expectMutationsBlocked(); // A legacy checkout with no order is ambiguous.
+    await seedOrder(unresolvedId, "failed");
+    await seedCart(sessionId, "active");
+    await expectMutationsBlocked(); // A live active cart does not mask an unresolved history.
+    expect(cache.get).not.toHaveBeenCalled();
+    expect(cache.setEx).not.toHaveBeenCalled();
+    expect(cache.del).not.toHaveBeenCalled();
   });
 
   it.each([

@@ -1,8 +1,10 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Pool } from "pg";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { loadBackendEnvironment } from "../../config/load-environment.js";
 import { CheckoutRepository } from "./checkout-repository.js";
+import { CheckoutService } from "./checkout-service.js";
+import type { CheckoutProviderSession } from "./checkout-provider.js";
 import { snapshotForInsertion } from "../policies/policy-contract.js";
 
 loadBackendEnvironment();
@@ -40,8 +42,9 @@ integrationDescribe("CheckoutRepository against PostgreSQL", () => {
   });
 
   it("only releases the live, eligible binding to its guest owner and revision", async () => {
-    const [cartId, orderId, listingId, customizationId, variantId, fabricId, itemId, reservationId] =
-      Array.from({ length: 8 }, () => randomUUID());
+    const [cartId, orderId, listingId, customizationId, variantId, fabricId,
+      itemId, reservationId, orderItemId, siblingId, extraReservationId, wrongItemId] =
+      Array.from({ length: 12 }, () => randomUUID());
     const sessionId = `integration_${randomUUID()}`;
     const guestHash = createHash("sha256").update(sessionId).digest("hex");
     const binding = {
@@ -102,25 +105,93 @@ integrationDescribe("CheckoutRepository against PostgreSQL", () => {
       })],
     );
     await pool.query(
-      `insert into fabric_reservations (id, fabric_id, cart_id, cart_item_id, order_id, quantity, expires_at)
-       values ($1, $2, $3, $4, $5, 1, now() + interval '1 hour')`,
-      [reservationId, fabricId, cartId, itemId, orderId],
+      `insert into order_items (id, order_id, fabric_id, quantity,
+          unit_amount_cents, total_amount_cents, listing_snapshot)
+       values ($1, $2, $3, 1, 1800, 1800, '{}')`,
+      [orderItemId, orderId, fabricId],
+    );
+    await pool.query(
+      `insert into fabric_reservations (
+         id, fabric_id, cart_id, cart_item_id, order_id, order_item_id, quantity, expires_at
+       ) values ($1, $2, $3, $4, $5, $6, 1, now() + interval '1 hour')`,
+      [reservationId, fabricId, cartId, itemId, orderId, orderItemId],
     );
 
+    const providerSession: CheckoutProviderSession = {
+      id: binding.sessionId, status: "open", paymentStatus: "unpaid", customerId: null,
+      expiresAt: new Date(Date.now() + 3600_000), url: "https://checkout.stripe.com/c/pay/test"
+    };
+    const createSession = vi.fn();
+    const retrieveSession = vi.fn().mockResolvedValue(providerSession);
+    const service = new CheckoutService({
+      clock: { now: () => new Date() },
+      observer: { error: vi.fn(), info: vi.fn(), warn: vi.fn() },
+      redirects: { cancelUrl: "https://kapchi.test/cart", successUrl: "https://kapchi.test/orders" },
+      provider: { createSession, retrieveSession },
+      repository
+    });
+    async function expectResumeDenied() {
+      await expect(service.resumeGuestCheckout(owner)).rejects.toMatchObject({
+        code: "CHECKOUT_RESUME_UNAVAILABLE"
+      });
+    }
     await expect(repository.findGuestCheckoutBinding(owner)).resolves.toEqual(binding);
     await expect(repository.findGuestCheckoutBinding({ ...owner, expectedRevision: 6 })).resolves.toBeNull();
     await expect(repository.findGuestCheckoutBinding({ ...owner, sessionId: randomUUID() })).resolves.toBeNull();
-    await expect(repository.canResumeGuestCheckout(owner, binding)).resolves.toBe(true);
+    await expect(service.resumeGuestCheckout(owner)).resolves.toMatchObject({ checkoutSessionId: binding.sessionId });
 
-    await pool.query("update fabric_reservations set order_id = null where id = $1", [reservationId]);
-    await expect(repository.canResumeGuestCheckout(owner, binding)).resolves.toBe(false);
+    await pool.query("update fabric_reservations set order_item_id = null where id = $1", [reservationId]);
+    await expectResumeDenied();
     await pool.query(
-      "update fabric_reservations set order_id = $2, expires_at = now() - interval '1 second' where id = $1",
-      [reservationId, orderId],
+      `insert into order_items (id, order_id, quantity, unit_amount_cents, total_amount_cents, listing_snapshot)
+       values ($1, $2, 1, 0, 0, '{}')`,
+      [wrongItemId, orderId],
     );
-    await expect(repository.canResumeGuestCheckout(owner, binding)).resolves.toBe(false);
-    await pool.query("update orders set status = 'paid', payment_status = 'paid', paid_at = now() where id = $1", [orderId]);
+    await pool.query("update fabric_reservations set order_item_id = $2 where id = $1", [reservationId, wrongItemId]);
+    await expectResumeDenied();
+    await pool.query("update fabric_reservations set order_item_id = $2 where id = $1", [reservationId, orderItemId]);
+    await pool.query("delete from order_items where id = $1", [wrongItemId]);
+    await pool.query(
+      `insert into fabric_reservations (id, fabric_id, order_id, quantity, expires_at)
+       values ($1, $2, $3, 1, now() + interval '1 hour')`,
+      [extraReservationId, fabricId, orderId],
+    );
+    await expectResumeDenied();
+    await pool.query("delete from fabric_reservations where id = $1", [extraReservationId]);
+    await pool.query("update fabric_reservations set expires_at = now() - interval '1 second' where id = $1", [reservationId]);
+    await expectResumeDenied();
+    await pool.query("update fabric_reservations set expires_at = now() + interval '1 hour' where id = $1", [reservationId]);
+
+    await pool.query(
+      `insert into orders (id, public_order_number, cart_id, status, payment_status)
+       values ($1, $2, $3, 'pending_payment', 'failed')`,
+      [siblingId, `RESUME-${siblingId}`, cartId],
+    );
+    const priorCalls = retrieveSession.mock.calls.length;
+    await expectResumeDenied();
+    expect(retrieveSession).toHaveBeenCalledTimes(priorCalls);
+    await pool.query("delete from orders where id = $1", [siblingId]);
+
+    let signalStart!: () => void;
+    let releaseProvider!: (session: CheckoutProviderSession) => void;
+    const started = new Promise<void>((resolve) => { signalStart = resolve; });
+    const released = new Promise<CheckoutProviderSession>((resolve) => { releaseProvider = resolve; });
+    retrieveSession.mockImplementationOnce(() => {
+      signalStart();
+      return released;
+    });
+    const result = expectResumeDenied();
+    try {
+      await Promise.race([started, result]);
+      await pool.query("update orders set status = 'paid', payment_status = 'paid', paid_at = now() where id = $1", [orderId]);
+    } finally {
+      releaseProvider(providerSession);
+      await result;
+    }
     await expect(repository.findGuestCheckoutBinding(owner)).resolves.toBeNull();
+    expect(createSession).not.toHaveBeenCalled();
+    const orders = await pool.query("select id from orders where cart_id = $1", [cartId]);
+    expect(orders.rows).toEqual([{ id: orderId }]);
   });
 
   it("persists one event for concurrent deterministic failures", async () => {

@@ -362,8 +362,8 @@ export function createPaymentsPlugin(
         const authMode = request.auth ? "authenticated" : "guest";
         const body = parseJsonBody(request.body);
         const resume = typeof body === "object" && body !== null && "resume" in body;
+        if (!request.auth || resume) reply.header("cache-control", "private, no-store");
         if (resume) {
-          reply.header("cache-control", "private, no-store");
           if (request.auth) return checkoutNotFound(reply);
         }
         const { error, value } = resume

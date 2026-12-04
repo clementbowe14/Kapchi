@@ -355,6 +355,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
       },
       policyAssertion,
     );
+    expect(response.headers["cache-control"]).toBe("private, no-store");
     await app.close();
   });
 

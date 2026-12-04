@@ -362,6 +362,23 @@ describe("CheckoutService", () => {
     expect(createSession).not.toHaveBeenCalled();
   });
 
+  it("does not replace a bound guest session on a Stripe retrieval failure", async () => {
+    const repository = createRepository();
+    const observer = createObserver();
+    repository.findGuestCheckoutBinding.mockResolvedValue(guestBinding);
+    retrieveSession.mockRejectedValue(new Error("private provider diagnostics"));
+    const { service } = createService({ observer, repository });
+
+    await expect(service.resumeGuestCheckout(resumeContext)).rejects.toMatchObject({
+      name: "CheckoutProviderError"
+    });
+    expect(observer.error).toHaveBeenCalledWith("checkout.provider.failed", {
+      errorType: "Error", orderId, providerOperation: "retrieve"
+    });
+    expect(createSession).not.toHaveBeenCalled();
+    expect(repository.markProviderFailure).not.toHaveBeenCalled();
+  });
+
   it.each([
     { status: "complete" }, { paymentStatus: "paid", status: "open" }
   ] satisfies Partial<CheckoutProviderSession>[])(

@@ -391,6 +391,7 @@ export function CartCheckoutClient({
     cartRevision.current = 0;
     setCart(EMPTY_CART);
     setCartPhase("empty");
+    setCheckoutNotice((notice) => notice?.resume ? null : notice);
     publishCartInvalidation();
   }, []);
 
@@ -420,7 +421,10 @@ export function CartCheckoutClient({
     if (needsPolicyBundle) void loadPolicyBundle();
   }, [loadPolicyBundle, needsPolicyBundle]);
 
-  const loadCart = useCallback(async (refreshGuestSnapshot = false) => {
+  const loadCart = useCallback(async (
+    refreshGuestSnapshot = false,
+    pendingNotice: CheckoutNotice | null = null,
+  ) => {
     if (!authLoaded) {
       setCartPhase("auth_loading");
       return;
@@ -434,7 +438,7 @@ export function CartCheckoutClient({
       cartRevision.current = -1;
       setCart(null);
     }
-    if (refreshGuestSnapshot) setCheckoutNotice(null);
+    if (refreshGuestSnapshot) setCheckoutNotice(pendingNotice);
 
     const sequence = ++loadSequence.current;
     const generation = cartGeneration.current;
@@ -513,7 +517,9 @@ export function CartCheckoutClient({
         return;
       }
 
-      commitCart(loadedCart, generation);
+      if (commitCart(loadedCart, generation) && !loadedCart.checkoutPending) {
+        setCheckoutNotice((notice) => notice?.resume ? null : notice);
+      }
     } catch (error) {
       if (sequence !== loadSequence.current) {
         return;
@@ -814,6 +820,20 @@ export function CartCheckoutClient({
               : checkoutErrorMessage(error),
           resume: true,
           retryable,
+        });
+        return;
+      }
+
+      if (
+        !signedIn &&
+        error instanceof CheckoutApiError &&
+        error.status === 409 &&
+        error.code === "CHECKOUT_RESUME_UNAVAILABLE"
+      ) {
+        await loadCart(true, {
+          message: checkoutErrorMessage(error),
+          resume: true,
+          retryable: false,
         });
         return;
       }

@@ -354,8 +354,7 @@ export function createCartPlugin(dependencies: CartPluginDependencies = {}) {
         const result = request.auth
           ? await service.getAuthenticatedCart(request.auth.userId)
           : await service.getGuestCart(
-              (await getGuestCartContext(request)) ??
-                (await getGuestCartReadContext(request)) ??
+              (await getGuestCartReadContext(request)) ??
                 (await createGuestCartContext(request, reply)),
             );
         completed(observer, "cart.read.completed", "read", actor, result, startedAt);
@@ -393,8 +392,7 @@ export function createCartPlugin(dependencies: CartPluginDependencies = {}) {
             result = await service.getAuthenticatedCartSummary(request.auth.userId);
           } else {
             reply.header("Cache-Control", "private, no-store");
-            const context = (await getGuestCartContext(request)) ??
-              (await getGuestCartReadContext(request));
+            const context = await getGuestCartReadContext(request);
             result = context
               ? await service.getGuestCartSummary(context)
               : EMPTY_CART_SUMMARY;
@@ -432,10 +430,10 @@ export function createCartPlugin(dependencies: CartPluginDependencies = {}) {
         const service = servicesFor(request.log).claim;
 
         try {
-          const guestContext = await getGuestCartClaimContext(request);
+          const { guestContext, preserveCookie } = await getGuestCartClaimContext(request);
           const result = await service.claim(request.auth, guestContext);
 
-          if (request.cookies[GUEST_SESSION_COOKIE]) {
+          if (!preserveCookie && request.cookies[GUEST_SESSION_COOKIE]) {
             reply.clearCookie(GUEST_SESSION_COOKIE, { path: "/" });
           }
           completed(

@@ -82,6 +82,8 @@ jobs:
             src/modules/payments/checkout-repository.database.integration.test.ts \
             src/database/checkout-replay-permissions.database.integration.test.ts \
             src/modules/cart/guest-checkout.database.integration.test.ts \
+            src/modules/cart/guest-session.test.ts \
+            src/modules/cart/plugin.test.ts \
             src/modules/payments/checkout-service.test.ts \
             src/modules/payments/checkout-repository.test.ts \
             src/modules/payments/plugin.test.ts \
