@@ -3,6 +3,8 @@ import { Buffer } from "node:buffer";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { config } from "../../config/index.js";
 import { safeErrorDetails } from "../../observability/safe-error.js";
+import { CartClaimConflictError } from "./claim-errors.js";
+import { CartCheckoutStartedError } from "./errors.js";
 
 export const GUEST_SESSION_COOKIE = "session_id";
 export const GUEST_SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
@@ -58,6 +60,27 @@ export type GuestCartContext = {
   cartId: string;
   sessionId: string;
 };
+
+export type GuestCartReadContext = GuestCartContext & {
+  checkoutStarted: boolean;
+  checkoutPending: boolean;
+};
+
+// Both the cookie lookup and the cart snapshot use the same order eligibility.
+// The caller checks the status (and, for display, the expiration) of carts c.
+export const GUEST_CART_PENDING_ORDER_SQL = `
+  exists (
+    select 1 from orders o
+    where o.cart_id = c.id
+      and o.status = 'pending_payment'
+      and o.payment_status in ('unpaid', 'checkout_started', 'failed')
+  )
+  and not exists (
+    select 1 from orders o
+    where o.cart_id = c.id
+      and o.payment_status in ('paid', 'partially_refunded', 'refunded')
+  )
+`;
 
 export function hashSessionId(sessionId: string) {
   return createHash("sha256").update(sessionId).digest("hex");
@@ -157,7 +180,7 @@ function setGuestSessionCookie(reply: FastifyReply, sessionId: string) {
   );
 }
 
-async function createGuestCartContext(
+export async function createGuestCartContext(
   request: FastifyRequest,
   reply: FastifyReply,
 ): Promise<GuestCartContext> {
@@ -359,6 +382,15 @@ export async function getOrCreateGuestCartContext(
     if (context) {
       return context;
     }
+
+    // The active lookup may have missed a cart that just started checkout.
+    const readContext = await getGuestCartReadContext(request);
+    if (readContext?.checkoutStarted) {
+      throw new CartCheckoutStartedError();
+    }
+    if (readContext) {
+      return { cartId: readContext.cartId, sessionId };
+    }
   }
 
   return createGuestCartContext(request, reply);
@@ -374,6 +406,51 @@ export async function getGuestCartContext(
   }
 
   return resolveGuestCartContext(request, sessionId);
+}
+
+/** Resolves cookie ownership without Redis. Checkout order eligibility does not imply cart expiry was checked. */
+export async function getGuestCartReadContext(
+  request: FastifyRequest,
+): Promise<GuestCartReadContext | null> {
+  const sessionId = request.cookies[GUEST_SESSION_COOKIE];
+
+  if (!isValidSessionId(sessionId)) {
+    return null;
+  }
+
+  const result = await request.server.pg.query<{
+    id: string;
+    checkout_started: boolean;
+    checkout_pending: boolean;
+  }>(
+    `
+      select
+        c.id,
+        c.status = 'checkout_started' as checkout_started,
+        case when c.status = 'checkout_started' then ${GUEST_CART_PENDING_ORDER_SQL}
+          else false
+        end as checkout_pending
+      from carts c
+      where c.guest_token_hash = $1
+        and (
+          (c.status = 'active' and c.expires_at > now())
+          or c.status = 'checkout_started'
+        )
+      order by (c.status = 'active') desc, c.created_at desc, c.id desc
+      limit 1
+    `,
+    [hashSessionId(sessionId)],
+  );
+  const cart = result.rows[0];
+
+  return cart
+    ? {
+        cartId: cart.id,
+        sessionId,
+        checkoutStarted: cart.checkout_started,
+        checkoutPending: cart.checkout_pending
+      }
+    : null;
 }
 
 export async function getGuestCartSessionContext(
@@ -414,25 +491,10 @@ export async function getGuestCartSessionContext(
 export async function getGuestCartClaimContext(
   request: FastifyRequest,
 ): Promise<GuestCartContext | null> {
-  const sessionId = request.cookies[GUEST_SESSION_COOKIE];
+  const context = await getGuestCartReadContext(request);
 
-  if (!isValidSessionId(sessionId)) {
-    return null;
+  if (context?.checkoutStarted) {
+    throw new CartClaimConflictError("A cart that has started checkout cannot be claimed.");
   }
-
-  const result = await request.server.pg.query<{ id: string }>(
-    `
-      select id
-      from carts
-      where guest_token_hash = $1
-        and status = 'active'
-        and expires_at > now()
-      order by created_at desc, id desc
-      limit 1
-    `,
-    [hashSessionId(sessionId)],
-  );
-  const cartId = result.rows[0]?.id;
-
-  return cartId ? { cartId, sessionId } : null;
+  return context ? { cartId: context.cartId, sessionId: context.sessionId } : null;
 }

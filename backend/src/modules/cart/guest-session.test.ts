@@ -32,6 +32,7 @@ const {
   buildGuestSessionCookieOptions,
   getGuestCartClaimContext,
   getGuestCartContext,
+  getGuestCartReadContext,
   getGuestCartSessionContext,
   getOrCreateGuestCartContext,
   MAX_GUEST_SESSION_RECORD_BYTES
@@ -400,10 +401,9 @@ describe("guest session cart context", () => {
 
     expect(context.cartId).not.toBe(existingCartId);
     expect(context.sessionId).not.toBe(sessionId);
-    expect(databaseCalls).toHaveLength(3);
     expect(databaseCalls[0].text).toContain("select id");
     expect(databaseCalls[1].text).toContain("where guest_token_hash = $1");
-    expect(databaseCalls[2].text).toContain("insert into carts");
+    expect(databaseCalls.at(-1)?.text).toContain("insert into carts");
     expect(calls.setEx[0].key).toBe(
       `guest_session:${sha256(context.sessionId)}`,
     );
@@ -443,9 +443,8 @@ describe("guest session cart context", () => {
       );
 
       expect(context.sessionId).not.toBe(sessionId);
-      expect(databaseCalls).toHaveLength(2);
       expect(databaseCalls[0].text).toContain("where guest_token_hash = $1");
-      expect(databaseCalls[1].text).toContain("insert into carts");
+      expect(databaseCalls.at(-1)?.text).toContain("insert into carts");
     }
   });
 
@@ -496,9 +495,8 @@ describe("guest session cart context", () => {
       expect(Buffer.byteLength(oversizedValue, "utf8")).toBe(1025);
       expect(parseSpy).not.toHaveBeenCalledWith(oversizedValue);
       expect(context.sessionId).not.toBe(oversizedSessionId);
-      expect(databaseCalls).toHaveLength(2);
       expect(databaseCalls[0].text).toContain("where guest_token_hash = $1");
-      expect(databaseCalls[1].text).toContain("insert into carts");
+      expect(databaseCalls.at(-1)?.text).toContain("insert into carts");
     } finally {
       parseSpy.mockRestore();
     }
@@ -818,7 +816,9 @@ describe("guest session cart context", () => {
     const sessionId = "claim_session_id_abcdefghijklmnopqrstuvwxyz123456789";
     const cartId = "53fcaccc-1baa-4072-abbb-c51d20f3588b";
     const { calls: redisCalls, redis } = createRedisMock();
-    const { calls, database } = createDatabaseMock([{ rows: [{ id: cartId }] }]);
+    const { calls, database } = createDatabaseMock([{
+      rows: [{ id: cartId, checkout_started: false, checkout_pending: false }]
+    }]);
 
     await expect(
       getGuestCartClaimContext(
@@ -830,6 +830,32 @@ describe("guest session cart context", () => {
     expect(calls[0].values).toEqual([sha256(sessionId)]);
     expect(calls[0].text).toContain("status = 'active'");
     expect(calls[0].text).toContain("expires_at > now()");
-    expect(calls[0].text).not.toContain("checkout_started");
   });
+
+  test.each([false, true])(
+    "keeps the checkout ownership context even when checkoutPending is %s",
+    async (checkoutPending) => {
+      const sessionId = "checkout_session_id_abcdefghijklmnopqrstuvwxyz123456";
+      const { redis, calls: redisCalls } = createRedisMock();
+      const { calls, database } = createDatabaseMock([{
+        rows: [{
+          id: existingCartId,
+          checkout_started: true,
+          checkout_pending: checkoutPending
+        }]
+      }]);
+      await expect(getGuestCartReadContext(
+        createRequestMock(redis, database, { session_id: sessionId }),
+      )).resolves.toEqual({
+        cartId: existingCartId,
+        sessionId,
+        checkoutStarted: true,
+        checkoutPending
+      });
+      expect(calls).toHaveLength(1);
+      expect(calls[0].values).toEqual([sha256(sessionId)]);
+      expect(redisCalls.get).toHaveLength(0);
+      expect(redisCalls.setEx).toHaveLength(0);
+    },
+  );
 });

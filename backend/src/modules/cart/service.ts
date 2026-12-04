@@ -93,7 +93,7 @@ export class CartService {
 
     const requestFingerprint = fingerprintCartItemInput(input);
     const result = await this.repository.withTransaction(async (client) => {
-      const cart = await this.repository.lockGuestCart(client, durableContext(context));
+      const cart = await this.repository.lockGuestCart(client, durableContext(context), "add");
       const replay = await this.repository.loadAddIdempotency(
         client,
         cart.id,

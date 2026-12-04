@@ -1,15 +1,16 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
 import { loadBackendEnvironment } from "../../config/load-environment.js";
 import { CheckoutRepository } from "./checkout-repository.js";
+import { snapshotForInsertion } from "../policies/policy-contract.js";
 
 loadBackendEnvironment();
 
 const integrationDescribe =
   process.env.RUN_DATABASE_INTEGRATION_TESTS === "true" ? describe : describe.skip;
 
-integrationDescribe("CheckoutRepository catalog failure marker", () => {
+integrationDescribe("CheckoutRepository against PostgreSQL", () => {
   let cartIds: string[] = [];
   let orderIds: string[] = [];
   let pool: Pool;
@@ -17,6 +18,10 @@ integrationDescribe("CheckoutRepository catalog failure marker", () => {
   beforeAll(async () => {
     const { createDatabasePool } = await import("../../database/client.js");
     pool = createDatabasePool();
+    const { rows } = await pool.query<{ name: string }>("select current_database() as name");
+    if (process.env.NODE_ENV !== "test" || !/(?:^|_)test(?:_|$)/.test(rows[0]?.name ?? "")) {
+      throw new Error("Checkout repository tests require a disposable test database");
+    }
   });
 
   afterEach(async () => {
@@ -32,6 +37,90 @@ integrationDescribe("CheckoutRepository catalog failure marker", () => {
 
   afterAll(async () => {
     await pool?.end();
+  });
+
+  it("only releases the live, eligible binding to its guest owner and revision", async () => {
+    const [cartId, orderId, listingId, customizationId, variantId, fabricId, itemId, reservationId] =
+      Array.from({ length: 8 }, () => randomUUID());
+    const sessionId = `integration_${randomUUID()}`;
+    const guestHash = createHash("sha256").update(sessionId).digest("hex");
+    const binding = {
+      orderId, publicOrderNumber: `RESUME-${orderId}`, sessionId: `cs_test_${orderId}`
+    };
+    const policy = snapshotForInsertion();
+    const owner = { cartId, sessionId, expectedRevision: 7 };
+    const repository = new CheckoutRepository(pool);
+    // Policy assertions are immutable. This uniquely keyed fixture stays in the disposable database.
+    await pool.query(
+      `insert into carts (id, guest_token_hash, status, revision, subtotal_cents, expires_at)
+       values ($1, $2, 'checkout_started', 7, 1800, now() + interval '1 hour')`,
+      [cartId, guestHash],
+    );
+    await pool.query(
+      `insert into orders (id, public_order_number, cart_id, status, payment_status,
+                           stripe_checkout_session_id, subtotal_cents, total_cents)
+       values ($1, $2, $3, 'pending_payment', 'checkout_started', $4, 1800, 1800)`,
+      [orderId, binding.publicOrderNumber, cartId, binding.sessionId],
+    );
+    await expect(repository.findGuestCheckoutBinding(owner)).resolves.toBeNull();
+    await pool.query(
+      `insert into order_policy_assertions (
+         order_id, schema_version, bundle_version, effective_date, checkout_statement_version,
+         checkout_statement_digest, documents, assertions
+       ) values ($1, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb)`,
+      [orderId, policy.schemaVersion, policy.bundleVersion, policy.effectiveDate,
+        policy.checkoutStatement.version, policy.checkoutStatement.digest,
+        JSON.stringify(policy.documents), JSON.stringify(policy.assertions)],
+    );
+    await pool.query(
+      `with listing as (
+         insert into listings (id, slug, title, status, requires_fabric, base_price_cents)
+         values ($1, $1::uuid::text, 'Resume test item', 'active', true, 1800) returning id
+       ), customization as (
+         insert into listing_customization_sets (id, listing_id, customization_set_id)
+         select $2, listing.id, cs.id from listing cross join customization_sets cs
+         where cs.kind = 'blank' returning id, listing_id
+       )
+       insert into listing_price_variants (id, listing_id, listing_customization_set_id,
+         variant_key, unit_amount_cents, stripe_product_id, stripe_price_id)
+       select $3, listing_id, id, 'blank', 1800, 'prod_' || $3::uuid, 'price_' || $3::uuid
+       from customization`,
+      [listingId, customizationId, variantId],
+    );
+    await pool.query("insert into fabrics (id, name, quantity_on_hand) values ($1, 'Test Navy', 5)", [fabricId]);
+    await pool.query("insert into listing_fabrics (listing_id, fabric_id) values ($1, $2)", [listingId, fabricId]);
+    await pool.query(
+      `insert into cart_items (id, cart_id, listing_id, listing_customization_set_id,
+         listing_price_variant_id, fabric_id, quantity, unit_amount_cents,
+         production_priority_code, production_estimate_snapshot, customization_payload)
+       values ($1, $2, $3, $4, $5, $6, 1, 1800, 'standard', $7::jsonb,
+         '{"fontOptionId":null,"imageAssetId":null,"line1":"","line2":"","trimOptionId":null}'::jsonb)`,
+      [itemId, cartId, listingId, customizationId, variantId, fabricId, JSON.stringify({
+        maximumBusinessDays: 7, minimumBusinessDays: 5, priorityCode: "standard",
+        priorityLabel: "Standard", quotedAt: "2026-10-01T16:00:00.000Z",
+        ruleId: randomUUID(), ruleRevision: 1, schemaVersion: 1
+      })],
+    );
+    await pool.query(
+      `insert into fabric_reservations (id, fabric_id, cart_id, cart_item_id, order_id, quantity, expires_at)
+       values ($1, $2, $3, $4, $5, 1, now() + interval '1 hour')`,
+      [reservationId, fabricId, cartId, itemId, orderId],
+    );
+
+    await expect(repository.findGuestCheckoutBinding(owner)).resolves.toEqual(binding);
+    await expect(repository.findGuestCheckoutBinding({ ...owner, expectedRevision: 6 })).resolves.toBeNull();
+    await expect(repository.findGuestCheckoutBinding({ ...owner, sessionId: randomUUID() })).resolves.toBeNull();
+    await expect(repository.canResumeGuestCheckout(owner, binding)).resolves.toBe(true);
+
+    await pool.query("update fabric_reservations set order_id = null where id = $1", [reservationId]);
+    await expect(repository.canResumeGuestCheckout(owner, binding)).resolves.toBe(false);
+    await pool.query(
+      "update fabric_reservations set order_id = $2, expires_at = now() - interval '1 second' where id = $1",
+      [reservationId, orderId],
+    );
+    await expect(repository.canResumeGuestCheckout(owner, binding)).resolves.toBe(false);
+    await pool.query("update orders set status = 'paid', payment_status = 'paid', paid_at = now() where id = $1", [orderId]);
+    await expect(repository.findGuestCheckoutBinding(owner)).resolves.toBeNull();
   });
 
   it("persists one event for concurrent deterministic failures", async () => {

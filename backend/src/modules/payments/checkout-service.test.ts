@@ -8,7 +8,10 @@ import {
   CheckoutService,
   type CheckoutServiceDependencies
 } from "./checkout-service.js";
-import { CheckoutPolicyVersionStaleError } from "./checkout-errors.js";
+import {
+  CheckoutPolicyVersionStaleError,
+  GuestCheckoutResumeRequiredError
+} from "./checkout-errors.js";
 import { activePolicyBundle } from "../policies/policy-contract.js";
 
 const orderId = "2db9f8e1-d0f0-4b39-b521-1ab59db038c8";
@@ -16,6 +19,13 @@ const replacementOrderId = "7ad85754-c339-4214-af6e-519eabc38501";
 const context = {
   cartId: "53fcaccc-1baa-4072-abbb-c51d20f3588b",
   sessionId: "valid_session_id_abcdefghijklmnopqrstuvwxyz123456789"
+};
+const accountContext = { cartId: context.cartId, authSubject: "user_checkout_test" };
+const resumeContext = { ...context, expectedRevision: 3 };
+const guestBinding = {
+  orderId,
+  publicOrderNumber: "KAP-2DB9F8E1D0F0",
+  sessionId: "cs_test_123"
 };
 const contact = {
   customerEmail: "customer@example.com",
@@ -73,7 +83,9 @@ function createRepository(
   existingStripeSessionId: string | null = null,
 ) {
   return {
+    canResumeGuestCheckout: vi.fn(),
     finalizeCheckout: vi.fn(),
+    findGuestCheckoutBinding: vi.fn(),
     getCheckoutStatus: vi.fn(),
     markCatalogUnavailable: vi.fn(async () => ({
       cartId: context.cartId,
@@ -205,7 +217,7 @@ describe("CheckoutService", () => {
     retrieveSession.mockResolvedValue(providerSession());
     const { service } = createService({ observer, repository });
 
-    const result = await service.startCheckout(context, contact, policyAssertion);
+    const result = await service.startCheckout(accountContext, contact, policyAssertion);
 
     expect(retrieveSession).toHaveBeenCalledWith("cs_test_123");
     expect(createSession).not.toHaveBeenCalled();
@@ -239,7 +251,7 @@ describe("CheckoutService", () => {
       repository
     });
 
-    const result = await service.startCheckout(context, contact, policyAssertion);
+    const result = await service.startCheckout(accountContext, contact, policyAssertion);
 
     expect(repository.retireTerminalCheckout).toHaveBeenCalledWith(
       orderId,
@@ -276,20 +288,109 @@ describe("CheckoutService", () => {
     expect(createSession).not.toHaveBeenCalled();
   });
 
-  it("retires a newly created session that has no reusable URL", async () => {
+  it("binds a newly created guest session that has no reusable URL without replacing it", async () => {
     const repository = createRepository();
     createSession.mockResolvedValue(providerSession({ url: null }));
     const { service } = createService({ repository });
 
     await expect(service.startCheckout(context, contact, policyAssertion)).rejects.toMatchObject({
-      name: "CheckoutProviderError"
+      code: "CHECKOUT_RESUME_UNAVAILABLE"
     });
-    expect(repository.retireTerminalCheckout).toHaveBeenCalledWith(
+    expect(repository.finalizeCheckout).toHaveBeenCalledWith(
       orderId,
       expect.objectContaining({ sessionId: "cs_test_123" }),
-      "provider_session_unusable",
     );
+    expect(repository.retireTerminalCheckout).not.toHaveBeenCalled();
     expect(repository.markProviderFailure).not.toHaveBeenCalled();
+  });
+
+  it("only retrieves the original session even across concurrent resume requests", async () => {
+    const repository = createRepository();
+    repository.findGuestCheckoutBinding.mockResolvedValue(guestBinding);
+    repository.canResumeGuestCheckout.mockResolvedValue(true);
+    retrieveSession.mockResolvedValue(providerSession());
+    const { service } = createService({ repository });
+
+    const results = await Promise.all([
+      service.resumeGuestCheckout(resumeContext),
+      service.resumeGuestCheckout(resumeContext)
+    ]);
+
+    expect(results[0]).toEqual(results[1]);
+    expect(results[0]).toMatchObject({ checkoutSessionId: guestBinding.sessionId, orderId });
+    expect(retrieveSession.mock.calls).toEqual([[guestBinding.sessionId], [guestBinding.sessionId]]);
+    expect(repository.canResumeGuestCheckout).toHaveBeenCalledWith(resumeContext, guestBinding);
+    for (const mutation of [
+      createSession, repository.prepareCheckout, repository.finalizeCheckout,
+      repository.retireTerminalCheckout, repository.markProviderFailure
+    ]) expect(mutation).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: "expired" },
+    { expiresAt: now },
+    { url: null },
+    { url: "https://checkout.stripe.com.evil.example/c/pay" },
+    { id: "cs_test_wrong" }
+  ] satisfies Partial<CheckoutProviderSession>[])(
+    "rejects a guest session which cannot be safely resumed: %j",
+    async (overrides) => {
+      const repository = createRepository();
+      repository.findGuestCheckoutBinding.mockResolvedValue(guestBinding);
+      retrieveSession.mockResolvedValue(providerSession(overrides));
+      const { service } = createService({ repository });
+
+      await expect(service.resumeGuestCheckout(resumeContext)).rejects.toMatchObject({
+        code: "CHECKOUT_RESUME_UNAVAILABLE"
+      });
+      expect(repository.canResumeGuestCheckout).not.toHaveBeenCalled();
+      expect(repository.retireTerminalCheckout).not.toHaveBeenCalled();
+      expect(createSession).not.toHaveBeenCalled();
+    },
+  );
+
+  it("does not release the Stripe URL when eligibility changes during retrieval", async () => {
+    const repository = createRepository();
+    repository.findGuestCheckoutBinding.mockResolvedValue(guestBinding);
+    repository.canResumeGuestCheckout.mockResolvedValue(false);
+    retrieveSession.mockResolvedValue(providerSession());
+    const { service } = createService({ repository });
+
+    await expect(service.resumeGuestCheckout(resumeContext)).rejects.toMatchObject({
+      code: "CHECKOUT_RESUME_UNAVAILABLE"
+    });
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { status: "complete" }, { paymentStatus: "paid", status: "open" }
+  ] satisfies Partial<CheckoutProviderSession>[])(
+    "routes a completed or paid session to confirmation: %j", async (overrides) => {
+    const repository = createRepository();
+    repository.findGuestCheckoutBinding.mockResolvedValue(guestBinding);
+    retrieveSession.mockResolvedValue(providerSession({ ...overrides, url: null }));
+    const { service } = createService({ repository });
+
+    await expect(service.resumeGuestCheckout(resumeContext)).rejects.toMatchObject({
+      name: "CheckoutAlreadyCompleteError",
+      checkoutSessionId: guestBinding.sessionId,
+      orderId
+    });
+    expect(repository.canResumeGuestCheckout).not.toHaveBeenCalled();
+    expect(createSession).not.toHaveBeenCalled();
+  });
+
+  it("stops a legacy start after the cart becomes pending if no durable session is bound", async () => {
+    const repository = createRepository();
+    repository.prepareCheckout.mockRejectedValue(new GuestCheckoutResumeRequiredError());
+    repository.findGuestCheckoutBinding.mockResolvedValue(null);
+    const { service } = createService({ repository });
+
+    await expect(service.startCheckout(context, contact, policyAssertion)).rejects.toMatchObject({
+      code: "CHECKOUT_RESUME_UNAVAILABLE"
+    });
+    expect(createSession).not.toHaveBeenCalled();
+    expect(retrieveSession).not.toHaveBeenCalled();
   });
 
   it("marks provider failure and observes only safe error details", async () => {

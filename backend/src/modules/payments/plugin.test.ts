@@ -158,7 +158,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     app.decorate("pg", {} as Pool);
     await app.register(
       createPaymentsPlugin({
-        checkoutServiceFactory: () => ({ startCheckout }),
+        checkoutServiceFactory: () => ({ startCheckout, resumeGuestCheckout: vi.fn() }),
         stripeClientFactory: () => ({
           checkout: { sessions: {} },
           webhooks: { constructEvent: mocks.constructEvent }
@@ -204,6 +204,8 @@ describe("paymentsPlugin Stripe webhooks", () => {
     const startCheckout = vi.fn(async () => checkoutResult);
     const repository = {
       finalizeCheckout: vi.fn(),
+      findGuestCheckoutBinding: vi.fn(),
+      canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus: vi.fn(),
       markCatalogUnavailable: vi.fn(),
       markProviderFailure: vi.fn(),
@@ -220,7 +222,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
       warn: vi.fn()
     };
     const clock = { now: () => new Date("2026-08-01T12:00:00.000Z") };
-    const checkoutServiceFactory = vi.fn(() => ({ startCheckout }));
+    const checkoutServiceFactory = vi.fn(() => ({ startCheckout, resumeGuestCheckout: vi.fn() }));
     const stripe = {
       checkout: { sessions: {} },
       webhooks: { constructEvent: mocks.constructEvent }
@@ -302,6 +304,8 @@ describe("paymentsPlugin Stripe webhooks", () => {
     const startCheckout = vi.fn(async () => checkoutResult);
     const repository = {
       finalizeCheckout: vi.fn(),
+      findGuestCheckoutBinding: vi.fn(),
+      canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus: vi.fn(),
       markCatalogUnavailable: vi.fn(),
       markProviderFailure: vi.fn(),
@@ -318,7 +322,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     await app.register(
       createPaymentsPlugin({
         checkoutRepositoryFactory: () => repository,
-        checkoutServiceFactory: () => ({ startCheckout }),
+        checkoutServiceFactory: () => ({ startCheckout, resumeGuestCheckout: vi.fn() }),
         stripeClientFactory: () => ({
           checkout: { sessions: {} },
           webhooks: { constructEvent: mocks.constructEvent }
@@ -368,7 +372,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     await app.register(
       createPaymentsPlugin({
         checkoutRepositoryFactory: () => ({}) as never,
-        checkoutServiceFactory: () => ({ startCheckout }),
+        checkoutServiceFactory: () => ({ startCheckout, resumeGuestCheckout: vi.fn() }),
         stripeClientFactory: () => ({
           checkout: { sessions: {} },
           webhooks: { constructEvent: mocks.constructEvent }
@@ -397,6 +401,56 @@ describe("paymentsPlugin Stripe webhooks", () => {
     await app.close();
   });
 
+  it("resumes only the cookie-owned cart and accepts no new checkout details", async () => {
+    const cartId = "53fcaccc-1baa-4072-abbb-c51d20f3588b";
+    const sessionId = "valid_session_id_abcdefghijklmnopqrstuvwxyz123456789";
+    const startCheckout = vi.fn();
+    const resumeGuestCheckout = vi.fn().mockResolvedValue({ checkoutSessionId: "cs_test_guest" });
+    const app = fastify({ logger: false });
+    await app.register(cookie);
+    await app.register(authPlugin);
+    app.decorate("pg", {
+      query: vi.fn(async () => ({
+        rows: [{ id: cartId, checkout_started: true, checkout_pending: true }]
+      }))
+    } as unknown as Pool);
+    await app.register(createPaymentsPlugin({
+      checkoutRepositoryFactory: () => ({}) as never,
+      checkoutServiceFactory: () => ({ startCheckout, resumeGuestCheckout }),
+      stripeClientFactory: () => ({ webhooks: { constructEvent: mocks.constructEvent } }) as never
+    }), { prefix: "/payments" });
+
+    try {
+      const payload = { resume: true, cartId, cartRevision: 2 };
+      const opts = { method: "POST", url: "/payments/checkout-sessions" } as const;
+      const cookies = { session_id: sessionId };
+      const invalidPayloads = [
+        { ...payload, cartRevision: 2_147_483_648 },
+        { ...payload, cartRevision: "2" },
+        { ...payload, resume: false },
+        { ...payload, customerEmail: "replacement@example.test" }
+      ];
+      for (const invalid of invalidPayloads) {
+        expect((await app.inject({ ...opts, cookies, payload: invalid })).statusCode).toBe(400);
+      }
+      expect((await app.inject({ ...opts, payload })).statusCode).toBe(404);
+      const otherCart = { ...payload, cartId: "2db9f8e1-d0f0-4b39-b521-1ab59db038c8" };
+      expect((await app.inject({ ...opts, cookies, payload: otherCart })).statusCode).toBe(404);
+      expect(resumeGuestCheckout).not.toHaveBeenCalled();
+
+      const response = await app.inject({ ...opts, cookies, payload });
+      expect(response.statusCode).toBe(200);
+      expect(response.headers["cache-control"]).toBe("private, no-store");
+      expect(response.headers["set-cookie"]).toBeUndefined();
+      expect(resumeGuestCheckout).toHaveBeenCalledExactlyOnceWith({
+        cartId, expectedRevision: 2, sessionId
+      });
+      expect(startCheckout).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
   it("returns safe item-level cart review issues", async () => {
     mocks.verifyClerkToken.mockResolvedValue({
       claims: {},
@@ -419,6 +473,8 @@ describe("paymentsPlugin Stripe webhooks", () => {
     });
     const repository = {
       finalizeCheckout: vi.fn(),
+      findGuestCheckoutBinding: vi.fn(),
+      canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus: vi.fn(),
       markCatalogUnavailable: vi.fn(),
       markProviderFailure: vi.fn(),
@@ -431,7 +487,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     await app.register(
       createPaymentsPlugin({
         checkoutRepositoryFactory: () => repository,
-        checkoutServiceFactory: () => ({ startCheckout }),
+        checkoutServiceFactory: () => ({ startCheckout, resumeGuestCheckout: vi.fn() }),
         stripeClientFactory: () => ({
           checkout: { sessions: {} },
           webhooks: { constructEvent: mocks.constructEvent }
@@ -476,6 +532,8 @@ describe("paymentsPlugin Stripe webhooks", () => {
     });
     const repository = {
       finalizeCheckout: vi.fn(),
+      findGuestCheckoutBinding: vi.fn(),
+      canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus: vi.fn(),
       markCatalogUnavailable: vi.fn(),
       markProviderFailure: vi.fn(),
@@ -488,7 +546,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     await app.register(
       createPaymentsPlugin({
         checkoutRepositoryFactory: () => repository,
-        checkoutServiceFactory: () => ({ startCheckout }),
+        checkoutServiceFactory: () => ({ startCheckout, resumeGuestCheckout: vi.fn() }),
         stripeClientFactory: () => ({
           checkout: { sessions: {} },
           webhooks: { constructEvent: mocks.constructEvent }
@@ -543,6 +601,8 @@ describe("paymentsPlugin Stripe webhooks", () => {
     });
     const repository = {
       finalizeCheckout: vi.fn(),
+      findGuestCheckoutBinding: vi.fn(),
+      canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus: vi.fn(),
       markCatalogUnavailable: vi.fn(),
       markProviderFailure: vi.fn(),
@@ -555,7 +615,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     await app.register(
       createPaymentsPlugin({
         checkoutRepositoryFactory: () => repository,
-        checkoutServiceFactory: () => ({ startCheckout }),
+        checkoutServiceFactory: () => ({ startCheckout, resumeGuestCheckout: vi.fn() }),
         stripeClientFactory: () => ({
           checkout: { sessions: {} },
           webhooks: { constructEvent: mocks.constructEvent }
@@ -815,6 +875,8 @@ describe("paymentsPlugin Stripe webhooks", () => {
       .mockResolvedValueOnce(null);
     const repository = {
       finalizeCheckout: vi.fn(),
+      findGuestCheckoutBinding: vi.fn(),
+      canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus,
       markCatalogUnavailable: vi.fn(),
       markProviderFailure: vi.fn(),
@@ -875,6 +937,8 @@ describe("paymentsPlugin Stripe webhooks", () => {
     }));
     const repository = {
       finalizeCheckout: vi.fn(),
+      findGuestCheckoutBinding: vi.fn(),
+      canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus,
       markCatalogUnavailable: vi.fn(),
       markProviderFailure: vi.fn(),

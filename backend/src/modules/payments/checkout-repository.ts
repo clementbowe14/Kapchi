@@ -13,7 +13,8 @@ import {
   CheckoutNeedsReviewError,
   CheckoutPolicyAssertionRequiredError,
   CheckoutPolicyEvidenceMissingError,
-  CheckoutPolicyVersionStaleError
+  CheckoutPolicyVersionStaleError,
+  GuestCheckoutResumeRequiredError
 } from "./checkout-errors.js";
 import type {
   CatalogUnavailableDisposition,
@@ -23,6 +24,8 @@ import type {
   PolicyAssertion,
   CheckoutReviewIssue,
   CheckoutStatus,
+  GuestCheckoutBinding,
+  GuestCheckoutOwner,
   PreparedCheckout
 } from "./checkout-types.js";
 
@@ -62,6 +65,8 @@ type CartItemRow = QueryResultRow & {
   fabric_quantity_on_hand: number | null;
   fabric_quantity_reserved: number | null;
   fabric_reservation_id: string | null;
+  fabric_reservation_order_id: string | null;
+  fabric_reservation_cart_id: string | null;
   fabric_reservation_quantity: number | null;
   fabric_reservation_fabric_id: string | null;
   fabric_reservation_unexpired: boolean | null;
@@ -312,11 +317,11 @@ function orderNumber(orderId: string) {
 export class CheckoutRepository {
   constructor(private readonly pool: Pick<Pool, "connect" | "query">) {}
 
-  async withTransaction<T>(callback: (client: PoolClient) => Promise<T>) {
+  async withTransaction<T>(callback: (client: PoolClient) => Promise<T>, readSnapshot = false) {
     const client = await this.pool.connect();
 
     try {
-      await client.query("begin");
+      await client.query(readSnapshot ? "begin isolation level repeatable read read only" : "begin");
       const result = await callback(client);
       await client.query("commit");
       return result;
@@ -326,6 +331,50 @@ export class CheckoutRepository {
     } finally {
       client.release();
     }
+  }
+
+  private async loadGuestCheckoutBinding(client: Queryable, owner: GuestCheckoutOwner) {
+    const result = await client.query<GuestCheckoutBinding>(
+      `select o.id as "orderId", o.public_order_number as "publicOrderNumber",
+              o.stripe_checkout_session_id as "sessionId"
+       from carts c
+       join orders o on o.cart_id = c.id
+       join order_policy_assertions policy on policy.order_id = o.id
+       where c.id = $1 and c.guest_token_hash = $2
+         and c.status = 'checkout_started' and c.expires_at > now()
+         and ($3::integer is null or c.revision = $3)
+         and o.status = 'pending_payment'
+         and o.payment_status in ('unpaid', 'checkout_started', 'failed')
+         and o.stripe_checkout_session_id is not null
+         and not exists (select 1 from orders settled where settled.cart_id = c.id
+           and settled.payment_status in ('paid', 'partially_refunded', 'refunded'))
+         and not exists (select 1 from order_events failure where failure.order_id = o.id
+           and failure.event_type = 'checkout.catalog_unavailable')
+       limit 2`,
+      [owner.cartId, hashSessionId(owner.sessionId), owner.expectedRevision ?? null],
+    );
+    return result.rows.length === 1 ? result.rows[0]! : null;
+  }
+
+  async findGuestCheckoutBinding(owner: GuestCheckoutOwner) {
+    return this.loadGuestCheckoutBinding(this.pool, owner);
+  }
+
+  async canResumeGuestCheckout(owner: GuestCheckoutOwner, binding: GuestCheckoutBinding) {
+    // Recheck the binding and current item eligibility together after the provider read.
+    return this.withTransaction(async (client) => {
+      const current = await this.loadGuestCheckoutBinding(client, owner);
+      if (current?.orderId !== binding.orderId || current.sessionId !== binding.sessionId) {
+        return false;
+      }
+
+      const items = await this.loadCartItems(client, owner.cartId);
+      return items.length > 0 &&
+        new Set(items.map((item) => item.cart_item_id)).size === items.length &&
+        items.every((item) => !validationFailure(item) &&
+          (!item.fabric_id || (item.fabric_reservation_order_id === binding.orderId &&
+            item.fabric_reservation_cart_id === owner.cartId)));
+    }, true);
   }
 
   async prepareCheckout(
@@ -340,7 +389,14 @@ export class CheckoutRepository {
         throw new CheckoutCartNotFoundError();
       }
 
+      if ("sessionId" in owner && cart.status === "checkout_started") {
+        throw new GuestCheckoutResumeRequiredError();
+      }
+
       const existing = await this.findExistingOrder(client, cart.id);
+      if ("sessionId" in owner && existing) {
+        throw new GuestCheckoutResumeRequiredError();
+      }
       if (cart.status !== "active" && !existing) {
         throw new CheckoutNeedsReviewError("The cart checkout state cannot be recovered.");
       }
@@ -1353,6 +1409,8 @@ export class CheckoutRepository {
           lf.active as fabric_listing_active,
           fr.quantity as fabric_reservation_quantity,
           fr.id as fabric_reservation_id,
+          fr.order_id as fabric_reservation_order_id,
+          fr.cart_id as fabric_reservation_cart_id,
           fr.fabric_id as fabric_reservation_fabric_id,
           fr.expires_at > now() as fabric_reservation_unexpired,
           a.cart_id as asset_cart_id,

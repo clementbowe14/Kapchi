@@ -48,6 +48,7 @@ export type CartWarning = {
 
 export type CartView = {
   cartId?: string;
+  checkoutPending?: true;
   items: CartLine[];
   lineItemCount: number;
   revision: number;
@@ -288,6 +289,7 @@ export function parseCartView(value: unknown): CartView {
   return {
     ...aggregate,
     cartId: typeof value.cartId === "string" ? value.cartId : undefined,
+    ...(value.checkoutPending === true ? { checkoutPending: true as const } : {}),
     items,
     subtotalCents,
     warnings: Array.isArray(value.warnings)
@@ -431,6 +433,8 @@ export function checkoutErrorMessage(error: unknown) {
         return "Your cart changed and needs review. Check the affected items below.";
       case "CHECKOUT_ALREADY_COMPLETE":
         return "This checkout may already be complete. Check its payment status before trying again.";
+      case "CHECKOUT_RESUME_UNAVAILABLE":
+        return "We couldn't resume this checkout. Contact Kapchi support for help.";
       case "CHECKOUT_PROVIDER_ERROR":
         return "Stripe is temporarily unavailable. Your details are still here, so you can try again.";
       case "CHECKOUT_CATALOG_UNAVAILABLE":
@@ -466,6 +470,7 @@ export function isRetryableCheckoutError(error: unknown) {
   if (error instanceof CheckoutApiError) {
     if (
       error.code === "INVALID_CHECKOUT_URL" ||
+      error.code === "CHECKOUT_RESUME_UNAVAILABLE" ||
       error.code === "CHECKOUT_CATALOG_UNAVAILABLE"
     ) {
       return false;
