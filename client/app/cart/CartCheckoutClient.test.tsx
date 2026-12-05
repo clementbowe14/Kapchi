@@ -84,6 +84,15 @@ function jsonResponse(body: unknown, status = 200) {
   });
 }
 
+function pendingCartResponse() {
+  return cartResponse({
+    checkoutPending: true,
+    items: [{ ...cartResponse().items[0], quantity: 2 }],
+    revision: 7,
+    subtotalCents: 17000,
+  });
+}
+
 const policyBundle = {
   schemaVersion: 1 as const,
   bundleVersion: "2026-11-03.1",
@@ -122,9 +131,9 @@ describe("CartCheckoutClient", () => {
     render(<CartCheckoutClient />);
 
     expect(await screen.findByText("Graduation Stole")).toBeInTheDocument();
-    await user.click(
-      screen.getByRole("button", { name: "Continue to secure checkout" }),
-    );
+    const checkout = screen.getByRole("button", { name: "Continue to secure checkout" });
+    await waitFor(() => expect(checkout).toBeEnabled());
+    await user.click(checkout);
 
     expect(screen.getByText("Enter your email address.")).toBeInTheDocument();
     expect(screen.getByText("Enter your phone number.")).toBeInTheDocument();
@@ -133,6 +142,170 @@ describe("CartCheckoutClient", () => {
       "/api/cart/",
       expect.objectContaining({ credentials: "include" }),
     );
+  });
+
+  it("shows the original pending cart read-only and submits a single guest resume", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.mocked(fetch);
+    const redirect = vi.fn();
+    const pendingCart = pendingCartResponse();
+    const url = "https://checkout.stripe.com/c/pay/cs_test_pending";
+    let resolveResume!: (response: Response) => void;
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(pendingCart))
+      .mockReturnValueOnce(new Promise<Response>((resolve) => {
+        resolveResume = resolve;
+      }));
+
+    render(<CartCheckoutClient redirectToCheckout={redirect} />);
+    const resume = await screen.findByRole("button", { name: "Resume secure checkout" });
+    expect(screen.getByText("Graduation Stole")).toBeInTheDocument();
+    expect(screen.getByText("Class of 2027")).toBeInTheDocument();
+    expect(screen.getByText("Quantity: 2")).toBeInTheDocument();
+    expect(screen.getByText("$85.00 each")).toBeInTheDocument();
+    expect(screen.getAllByText("$170.00")).toHaveLength(2);
+    expect(screen.queryByRole("button", { name: /quantity|remove item/i })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Continue to secure checkout" })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Phone")).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(policyState.fetch).not.toHaveBeenCalled();
+
+    await user.dblClick(resume);
+    expect(resume).toBeDisabled();
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock).toHaveBeenNthCalledWith(
+      2,
+      "/api/payments/checkout-sessions",
+      expect.objectContaining({
+        credentials: "include",
+        headers: { "Content-Type": "application/json" },
+        method: "POST",
+      }),
+    );
+    expect(JSON.parse(String(fetchMock.mock.calls[1][1]?.body))).toEqual({
+      resume: true,
+      cartId: pendingCart.cartId,
+      cartRevision: pendingCart.revision,
+    });
+    await act(async () => resolveResume(jsonResponse({ url })));
+    expect(redirect).toHaveBeenCalledExactlyOnceWith(url);
+  });
+
+  it("offers a resume-only retry and recovers a completed session through confirmation", async () => {
+    const user = userEvent.setup();
+    const fetchMock = vi.mocked(fetch);
+    const redirectToCheckout = vi.fn();
+    const redirectToConfirmation = vi.fn();
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(pendingCartResponse()))
+      .mockResolvedValueOnce(jsonResponse({ error: "CHECKOUT_PROVIDER_ERROR", message: "private provider details" }, 502))
+      .mockResolvedValueOnce(jsonResponse({ error: "CHECKOUT_ALREADY_COMPLETE", checkoutSessionId: "cs_test_complete" }, 409));
+
+    render(<CartCheckoutClient {...{ redirectToCheckout, redirectToConfirmation }} />);
+    await user.click(await screen.findByRole("button", { name: "Resume secure checkout" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent("We couldn't resume secure checkout. Try again.");
+    await user.click(screen.getByRole("button", { name: "Try resume again" }));
+
+    expect(fetchMock.mock.calls[2][1]?.body).toBe(fetchMock.mock.calls[1][1]?.body);
+    expect(redirectToConfirmation).toHaveBeenCalledExactlyOnceWith(
+      "/checkout/confirmation?checkout_session_id=cs_test_complete",
+    );
+    expect(redirectToCheckout).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [409, "CHECKOUT_RESUME_UNAVAILABLE", "Contact Kapchi support for help."],
+    [404, "CHECKOUT_NOT_FOUND", "Refresh your cart to check its status."],
+  ])("shows safe help for a %i resume failure and clears it on refresh", async (status, error, help) => {
+    const user = userEvent.setup();
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(pendingCartResponse()))
+      .mockResolvedValueOnce(jsonResponse({ error, message: "private provider details" }, status))
+      .mockResolvedValueOnce(jsonResponse(pendingCartResponse()))
+      .mockResolvedValueOnce(jsonResponse(cartResponse({ items: [], revision: 0, subtotalCents: 0 })));
+
+    render(<CartCheckoutClient />);
+    await user.click(await screen.findByRole("button", { name: "Resume secure checkout" }));
+    const alert = await screen.findByRole("alert");
+    expect(alert).toHaveTextContent(help);
+    expect(alert).not.toHaveTextContent("private provider details");
+    expect(alert).toHaveFocus();
+    expect(screen.getByRole("button", { name: "Resume secure checkout" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /try .* again/i })).not.toBeInTheDocument();
+    expect(screen.getByText("Quantity: 2")).toBeInTheDocument();
+
+    await user.click(screen.getByRole("button", { name: "Refresh cart" }));
+    expect(await screen.findByRole("button", { name: "Resume secure checkout" })).toBeEnabled();
+    expect(screen.queryByRole("alert")).not.toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "Refresh cart" }));
+    expect(await screen.findByText("Your cart is empty")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Resume secure checkout" })).not.toBeInTheDocument();
+  });
+
+  it.each([
+    { refreshFails: false },
+    { refreshFails: true },
+  ])("discards the editable cart after a start conflict (refresh fails: $refreshFails)", async ({ refreshFails }) => {
+    const user = userEvent.setup();
+    const fetchMock = vi.mocked(fetch);
+    fetchMock
+      .mockResolvedValueOnce(jsonResponse(cartResponse({ revision: 8 })))
+      .mockResolvedValueOnce(jsonResponse({
+        error: "CHECKOUT_RESUME_UNAVAILABLE",
+        message: "private provider details",
+      }, 409));
+    if (refreshFails) fetchMock.mockRejectedValueOnce(new TypeError("offline"));
+    fetchMock.mockResolvedValueOnce(jsonResponse(pendingCartResponse()));
+
+    render(<CartCheckoutClient />);
+    await user.type(await screen.findByLabelText("Email"), "guest@example.com");
+    await user.type(screen.getByLabelText("Phone"), "+15550101010");
+    await acceptPolicies(user);
+    await user.click(screen.getByRole("button", { name: "Continue to secure checkout" }));
+
+    if (refreshFails) {
+      expect(await screen.findByText("Your cart is unavailable")).toBeInTheDocument();
+      expect(screen.queryByText("Graduation Stole")).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Remove item" })).not.toBeInTheDocument();
+      expect(screen.queryByRole("button", { name: "Continue to secure checkout" })).not.toBeInTheDocument();
+      await user.click(screen.getByRole("button", { name: "Retry cart" }));
+    }
+
+    expect(await screen.findByText("We couldn't resume this checkout. Contact Kapchi support for help.")).toBeInTheDocument();
+    expect(screen.queryByText("private provider details")).not.toBeInTheDocument();
+    expect(screen.getByText("Quantity: 2")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Resume secure checkout" })).toBeDisabled();
+    expect(screen.queryByRole("button", { name: /quantity|remove item|continue to secure checkout/i })).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Email")).not.toBeInTheDocument();
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+    expect(fetchMock).toHaveBeenNthCalledWith(3, "/api/cart/", expect.objectContaining({
+      cache: "no-store",
+      credentials: "include",
+    }));
+    expect(fetchMock.mock.calls.filter(([, init]) => init?.method === "POST")).toHaveLength(1);
+  });
+
+  it("reloads an active guest cart as pending when browser history restores it after checkout", async () => {
+    const user = userEvent.setup();
+    const redirectToCheckout = vi.fn();
+    vi.mocked(fetch)
+      .mockResolvedValueOnce(jsonResponse(cartResponse()))
+      .mockResolvedValueOnce(jsonResponse({ url: "https://checkout.stripe.com/c/pay/cs_test_pending" }))
+      .mockResolvedValueOnce(jsonResponse(pendingCartResponse()));
+
+    render(<CartCheckoutClient redirectToCheckout={redirectToCheckout} />);
+    await user.type(await screen.findByLabelText("Email"), "guest@example.com");
+    await user.type(screen.getByLabelText("Phone"), "+15550101010");
+    await acceptPolicies(user);
+    await user.click(screen.getByRole("button", { name: "Continue to secure checkout" }));
+    expect(redirectToCheckout).toHaveBeenCalledOnce();
+    await act(async () => {
+      window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true }));
+    });
+    expect(await screen.findByRole("button", { name: "Resume secure checkout" })).toBeEnabled();
+    expect(fetch).toHaveBeenLastCalledWith("/api/cart/", expect.objectContaining({ cache: "no-store" }));
   });
 
   it("keeps checkout actionable and focuses the policy checkbox when assent is missing", async () => {
@@ -160,7 +333,7 @@ describe("CartCheckoutClient", () => {
     await screen.findByText("Graduation Stole");
     expect(screen.getByRole("button", { name: "Continue to secure checkout" })).toBeDisabled();
     expect(screen.getByRole("button", { name: "Remove item" })).toBeEnabled();
-    await user.click(screen.getByRole("button", { name: "Retry policies" }));
+    await user.click(await screen.findByRole("button", { name: "Retry policies" }));
     expect(await screen.findByRole("checkbox", { name: /I agree to the Terms of Sale/ })).toBeInTheDocument();
   });
 

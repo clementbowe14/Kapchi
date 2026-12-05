@@ -6,8 +6,11 @@ import type {
 
 export type { CustomerPolicySnapshot, PolicyAssertion };
 
+export type GuestCheckoutOwner = GuestCartContext & { expectedRevision?: number };
+export type CheckoutStatusOwner = { authSubject: string } | { sessionId: string };
+
 export type CheckoutCartOwner =
-  | (GuestCartContext & { expectedRevision?: number })
+  | GuestCheckoutOwner
   | {
       authSubject: string;
       cartId?: string;
@@ -41,12 +44,29 @@ export type CheckoutLine = {
   stripePriceId: string;
 };
 
+export type GuestCheckoutReplayInput = {
+  customerEmail: string;
+  lines: Pick<CheckoutLine, "quantity" | "stripePriceId">[];
+  orderId: string;
+  expiresAtSeconds: number;
+};
+
+export type GuestCheckoutAttempt = {
+  request: GuestCheckoutReplayInput;
+  fingerprint: string;
+  retryUntil: Date;
+  awaitingInitialResult?: true;
+};
+
+export type GuestCheckoutAttemptSigner = (input: GuestCheckoutReplayInput) => string;
+
 export type PreparedCheckout = {
   cartId: string;
   cartRevision: number;
   cartStatus: "active" | "checkout_started";
   customerEmail: string;
   existingStripeSessionId: string | null;
+  guestAttempt?: GuestCheckoutAttempt;
   lines: CheckoutLine[];
   orderId: string;
   policySnapshot: CustomerPolicySnapshot;
@@ -60,6 +80,12 @@ export type CheckoutResult = {
   paymentStatus: "checkout_started";
   publicOrderNumber: string;
   url: string;
+};
+
+export type GuestCheckoutBinding = {
+  orderId: string;
+  publicOrderNumber: string;
+  sessionId: string;
 };
 
 export type CheckoutStatus = {

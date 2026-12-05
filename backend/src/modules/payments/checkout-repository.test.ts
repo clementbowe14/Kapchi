@@ -53,6 +53,7 @@ const context = {
   cartId: ids.cart,
   sessionId: "valid_session_id_abcdefghijklmnopqrstuvwxyz123456789"
 };
+const accountContext = { cartId: ids.cart, authSubject: "user_clerk_123" };
 const contact = {
   customerEmail: "customer@example.com",
   customerPhone: null,
@@ -223,7 +224,219 @@ function createPool(handler: (sql: string, values: unknown[]) => { rows: unknown
   return { pool, query };
 }
 
+const materializedAt = new Date("2026-12-05T12:00:00.125Z");
+const cartExpiresAt = new Date("2026-12-07T12:00:00.500Z");
+const holdExpiresAt = new Date("2026-12-05T13:00:00.500Z");
+const orderId = "2db9f8e1-d0f0-4b39-b521-1ab59db038c8";
+const orderItemId = "897b7613-9a21-473f-8789-f1cd71136a39";
+const fingerprint = "a".repeat(64);
+const binding = { orderId, publicOrderNumber: "KAP-2DB9F8E1D0F0", sessionId: "cs_test_guest" };
+const marker = {
+  cartRevision: 3,
+  expiresAtSeconds: Math.floor(holdExpiresAt.getTime() / 1_000),
+  fingerprint,
+  version: 1
+};
+
+function reservedItemRow(overrides: Record<string, unknown> = {}) {
+  return itemRow({
+    fabric_id: ids.fabric,
+    fabric_listing_active: true,
+    fabric_quantity_on_hand: 1,
+    fabric_quantity_reserved: 1,
+    fabric_reservation_cart_id: ids.cart,
+    fabric_reservation_expires_at: holdExpiresAt,
+    fabric_reservation_fabric_id: ids.fabric,
+    fabric_reservation_id: ids.reservation,
+    fabric_reservation_order_id: orderId,
+    fabric_reservation_quantity: 1,
+    fabric_reservation_unexpired: true,
+    fabric_status: "active",
+    ...overrides
+  });
+}
+
+const replayCandidate = {
+  ...binding,
+  cartExpiresAt,
+  cartRevision: 3,
+  customerEmail: contact.customerEmail,
+  hasCatalogFailure: false,
+  hasPolicy: true,
+  paymentStatus: "failed",
+  sessionId: null as string | null,
+  snapshotTime: new Date("2026-12-05T12:05:00.000Z")
+};
+const replayMaterialization = { marker, created_at: materializedAt };
+const replayReservation = { order_item_id: orderItemId, reservation_id: ids.reservation };
+
+function replayPool({
+  candidates = [replayCandidate],
+  items = [reservedItemRow()],
+  materializations = [replayMaterialization] as { marker: unknown; created_at: Date }[],
+  reservations = [replayReservation] as { order_item_id: string | null; reservation_id: string | null }[],
+  savedItems = [{ ...reservedItemRow(), id: orderItemId }]
+} = {}) {
+  return createPool((sql) => {
+    if (sql.includes("from carts c")) return { rows: candidates };
+    if (sql.includes("from order_events")) return { rows: materializations };
+    if (sql.includes("from cart_items ci")) return { rows: items };
+    if (sql.includes("full join")) return { rows: reservations };
+    if (sql.includes("from order_items")) return { rows: savedItems };
+    if (["begin isolation level repeatable read read only", "commit", "rollback"].includes(sql)) {
+      return { rows: [] };
+    }
+    throw new Error(`Unexpected replay query: ${sql}`);
+  });
+}
+
 describe("CheckoutRepository", () => {
+  describe("marked guest checkout", () => {
+    it.each([
+      ["the cart deadline", new Date("2026-12-05T12:50:00.550Z"), holdExpiresAt, "2026-12-05T12:50:00.000Z"],
+      ["the required hold deadline", cartExpiresAt, holdExpiresAt, "2026-12-05T13:00:00.000Z"],
+      ["the 23-hour limit", cartExpiresAt, cartExpiresAt, "2026-12-06T11:00:00.000Z"],
+    ])("signs and persists the original attempt bounded by %s", async (_, cartDeadline, holdDeadline, expiration) => {
+      const row = reservedItemRow({ fabric_reservation_expires_at: holdDeadline });
+      const { pool, query } = createPool((sql) => {
+        if (sql.includes("from carts")) return { rows: [{ ...cartRow(), expires_at: cartDeadline }] };
+        if (sql.includes("from cart_items ci")) return { rows: [row] };
+        if (sql.includes("update fabric_reservations")) return { rows: [{ id: ids.reservation }] };
+        if (sql.includes("as materialized_at")) return { rows: [{ materialized_at: materializedAt }] };
+        return mutableStateResult(sql, row) ?? { rows: [] };
+      });
+      const sign = vi.fn(() => fingerprint);
+
+      const prepared = await new CheckoutRepository(pool).prepareCheckout(context, contact, policyAssertion, sign);
+
+      const request = {
+        customerEmail: contact.customerEmail,
+        lines: [{ quantity: 1, stripePriceId: row.stripe_price_id }],
+        orderId: prepared.orderId,
+        expiresAtSeconds: Date.parse(expiration) / 1_000
+      };
+      expect(sign).toHaveBeenCalledExactlyOnceWith(request);
+      expect(prepared.guestAttempt).toEqual({
+        request, fingerprint, retryUntil: new Date("2026-12-05T12:15:00.125Z")
+      });
+      const event = query.mock.calls.find(([sql]) => sql.includes("checkout.materialized"));
+      expect(event?.[1]?.[0]).toBe(prepared.orderId);
+      expect(event?.[1]?.[2]).toEqual(materializedAt);
+      expect(JSON.parse(String(event?.[1]?.[1]))).toEqual({
+        cartId: ids.cart,
+        guestAttempt: { ...marker, expiresAtSeconds: request.expiresAtSeconds }
+      });
+      expect(query.mock.calls.at(-1)?.[0]).toBe("commit");
+    });
+
+    it("rolls back materialization when a still-live hold leaves under 31 minutes", async () => {
+      const row = reservedItemRow({ fabric_reservation_expires_at: new Date("2026-12-05T12:31:00.000Z") });
+      const { pool, query } = createPool((sql) => {
+        if (sql.includes("from carts")) return { rows: [{ ...cartRow(), expires_at: cartExpiresAt }] };
+        if (sql.includes("from cart_items ci")) return { rows: [row] };
+        if (sql.includes("update fabric_reservations")) return { rows: [{ id: ids.reservation }] };
+        if (sql.includes("as materialized_at")) return { rows: [{ materialized_at: materializedAt }] };
+        return mutableStateResult(sql, row) ?? { rows: [] };
+      });
+      const sign = vi.fn(() => fingerprint);
+      await expect(new CheckoutRepository(pool).prepareCheckout(context, contact, policyAssertion, sign))
+        .rejects.toThrow("expires too soon");
+      expect(sign).not.toHaveBeenCalled();
+      expect(query.mock.calls.some(([sql]) => sql.includes("checkout.materialized"))).toBe(false);
+      expect(query.mock.calls.at(-1)?.[0]).toBe("rollback");
+    });
+
+    it("rebuilds the original request in one owned, read-only snapshot", async () => {
+      const { pool, query } = replayPool();
+      await expect(new CheckoutRepository(pool).getGuestCheckoutReplay(context)).resolves.toEqual({
+        request: {
+          customerEmail: contact.customerEmail,
+          expiresAtSeconds: marker.expiresAtSeconds,
+          lines: [{ quantity: 1, stripePriceId: "price_test_stole" }],
+          orderId
+        },
+        fingerprint,
+        retryUntil: new Date("2026-12-05T12:15:00.125Z")
+      });
+      expect(query.mock.calls[0]?.[0]).toBe("begin isolation level repeatable read read only");
+      expect(query.mock.calls[1]?.[1]).toEqual([ids.cart, expect.stringMatching(/^[a-f0-9]{64}$/), null]);
+      expect(query.mock.calls[1]?.[0]).toContain("settled.payment_status in ('paid', 'partially_refunded', 'refunded')");
+      expect(query.mock.calls.at(-1)?.[0]).toBe("commit");
+      expect(pool.query).not.toHaveBeenCalled();
+    });
+
+    it("flags an otherwise eligible unpaid attempt without authorizing replay", async () => {
+      const { pool } = replayPool({ candidates: [{ ...replayCandidate, paymentStatus: "unpaid" }] });
+      await expect(new CheckoutRepository(pool).getGuestCheckoutReplay(context)).resolves.toMatchObject({
+        awaitingInitialResult: true
+      });
+    });
+
+    it.each([
+      ["a bound attempt", { candidates: [{ ...replayCandidate, sessionId: binding.sessionId }] }],
+      ["missing policy evidence", { candidates: [{ ...replayCandidate, hasPolicy: false }] }],
+      ["an unresolved sibling marked catalog unavailable", { candidates: [replayCandidate, { ...replayCandidate, hasCatalogFailure: true }] }],
+      ["an unmarked legacy order", { materializations: [] }],
+      ["a duplicate marker", { materializations: [replayMaterialization, replayMaterialization] }],
+      ["an invalid marker", { materializations: [{ ...replayMaterialization, marker: { ...marker, version: 2 } }] }],
+      ["revision drift even without a client assertion", { candidates: [{ ...replayCandidate, cartRevision: 4 }] }],
+      ["the exact cutoff", { candidates: [{ ...replayCandidate, snapshotTime: new Date("2026-12-05T12:15:00.125Z") }] }],
+      ["under 31 minutes of session life", { materializations: [{ ...replayMaterialization, marker: { ...marker, expiresAtSeconds: Date.parse("2026-12-05T12:34:59Z") / 1_000 } }] }],
+      ["a shorter cart deadline", { candidates: [{ ...replayCandidate, cartExpiresAt: new Date("2026-12-05T12:59:59Z") }] }],
+      ["a shorter live hold", { items: [reservedItemRow({ fabric_reservation_expires_at: new Date("2026-12-05T12:59:59Z") })] }],
+      ["a same-price product remap", { items: [reservedItemRow({ stripe_product_id: "prod_different" })] }],
+      ["a same-price variant remap", { items: [reservedItemRow({ listing_price_variant_id: "different-variant" })] }],
+      ["changed order quantity", { savedItems: [{ ...reservedItemRow({ quantity: 2 }), id: orderItemId }] }],
+      ["an unlinked order item", { reservations: [{ ...replayReservation, order_item_id: null }] }],
+      ["an unexpected active reservation", { reservations: [replayReservation, { order_item_id: null, reservation_id: "extra" }] }],
+    ] satisfies [string, NonNullable<Parameters<typeof replayPool>[0]>][])("denies replay for %s", async (_, options) => {
+      const { pool } = replayPool(options);
+      await expect(new CheckoutRepository(pool).getGuestCheckoutReplay(context)).resolves.toBeNull();
+    });
+
+    it("checks marked bound sessions after the retry cutoff without treating them as legacy", async () => {
+      const candidate = {
+        ...replayCandidate,
+        sessionId: binding.sessionId,
+        snapshotTime: new Date("2026-12-05T12:45:00.000Z")
+      };
+      const expiration = new Date(marker.expiresAtSeconds * 1_000);
+      const canResume = (overrides: NonNullable<Parameters<typeof replayPool>[0]> = {}, expiresAt = expiration) => {
+        const { pool } = replayPool({ candidates: [candidate], ...overrides });
+        return new CheckoutRepository(pool).canResumeGuestCheckout(context, binding, expiresAt);
+      };
+      await expect(canResume()).resolves.toBe(true);
+      await expect(canResume({}, new Date(expiration.getTime() - 1_000))).resolves.toBe(false);
+      await expect(canResume({ candidates: [{ ...candidate, cartRevision: 4 }] })).resolves.toBe(false);
+      await expect(canResume({ items: [reservedItemRow({ stripe_price_id: "price_remapped" })] })).resolves.toBe(false);
+      await expect(canResume({ items: [reservedItemRow({ fabric_reservation_expires_at: new Date(expiration.getTime() - 1_000) })] })).resolves.toBe(false);
+      await expect(canResume({ materializations: [{ ...replayMaterialization, marker: null }] })).resolves.toBe(false);
+
+      const { pool } = replayPool({ candidates: [candidate], materializations: [] });
+      await expect(new CheckoutRepository(pool).canResumeGuestCheckout(context, binding)).resolves.toBe(true);
+    });
+
+    it("rejects same-fabric reservations cross-linked to different catalog lines", async () => {
+      const secondOrderItemId = "second-order-item";
+      const secondReservationId = "second-reservation";
+      const first = reservedItemRow();
+      const second = reservedItemRow({
+        cart_item_id: "second-cart-item",
+        fabric_reservation_id: secondReservationId,
+        stripe_price_id: "price_second"
+      });
+      const { pool } = replayPool({
+        items: [first, second],
+        savedItems: [{ ...first, id: orderItemId }, { ...second, id: secondOrderItemId }],
+        reservations: [
+          { order_item_id: secondOrderItemId, reservation_id: ids.reservation },
+          { order_item_id: orderItemId, reservation_id: secondReservationId }
+        ]
+      });
+      await expect(new CheckoutRepository(pool).getGuestCheckoutReplay(context)).resolves.toBeNull();
+    });
+  });
+
   it("rejects a stale policy before creating an order or assertion", async () => {
     const row = itemRow();
     const { pool, query } = createPool((sql) => {
@@ -802,7 +1015,7 @@ describe("CheckoutRepository", () => {
     });
 
     const result = await new CheckoutRepository(pool).prepareCheckout(
-      context,
+      accountContext,
       contact,
       { ...policyAssertion, bundleVersion: "2026-10-01.1" },
     );
@@ -869,7 +1082,7 @@ describe("CheckoutRepository", () => {
     });
 
     const result = await new CheckoutRepository(pool).prepareCheckout(
-      context,
+      accountContext,
       contact,
       policyAssertion,
     );
@@ -920,7 +1133,7 @@ describe("CheckoutRepository", () => {
     });
 
     await expect(
-      new CheckoutRepository(pool).prepareCheckout(context, contact, {
+      new CheckoutRepository(pool).prepareCheckout(accountContext, contact, {
         ...policyAssertion,
         bundleVersion: "2026-10-01.1"
       }),
@@ -966,7 +1179,7 @@ describe("CheckoutRepository", () => {
 
     await expect(
       new CheckoutRepository(pool).prepareCheckout(
-        context,
+        accountContext,
         contact,
         policyAssertion,
       ),
@@ -975,6 +1188,19 @@ describe("CheckoutRepository", () => {
       query.mock.calls.some(([sql]) => String(sql).includes("from order_items")),
     ).toBe(false);
     expect(query.mock.calls.at(-1)?.[0]).toBe("rollback");
+  });
+
+  it("redirects a pending guest cart to retrieval before materializing or editing anything", async () => {
+    const { pool, query } = createPool((sql) => ({
+      rows: sql.includes("from carts") ? [{ ...cartRow(), status: "checkout_started" }] : []
+    }));
+    await expect(
+      new CheckoutRepository(pool).prepareCheckout(context, contact, policyAssertion),
+    ).rejects.toMatchObject({ name: "GuestCheckoutResumeRequiredError" });
+
+    expect(query.mock.calls.map(([sql]) => sql)).toEqual([
+      "begin", expect.stringContaining("for update"), "rollback"
+    ]);
   });
 
   it("loads status only through authenticated Clerk ownership", async () => {
@@ -1012,25 +1238,21 @@ describe("CheckoutRepository", () => {
     ]);
   });
 
-  it("loads guest status only through the cart and hashed cookie", async () => {
+  it("loads guest status through the exact Stripe session and hashed cookie", async () => {
     const query = vi.fn(async (_sql: string, _values: unknown[] = []) => ({
       rows: []
     }));
     const pool = { connect: vi.fn(), query } as unknown as Pool;
 
     const status = await new CheckoutRepository(pool).getCheckoutStatus(
-      context,
+      { sessionId: context.sessionId },
       "cs_test_guest",
     );
 
     expect(status).toBeNull();
-    expect(String(query.mock.calls[0][0])).toContain("c.guest_token_hash = $3");
-    expect(query.mock.calls[0][1]?.slice(0, 2)).toEqual([
-      "cs_test_guest",
-      ids.cart
-    ]);
-    expect(query.mock.calls[0][1]?.[2]).not.toBe(context.sessionId);
-    expect(String(query.mock.calls[0][1]?.[2])).toHaveLength(64);
+    expect(String(query.mock.calls[0][0])).toContain("o.stripe_checkout_session_id = $1");
+    expect(String(query.mock.calls[0][0])).toContain("c.guest_token_hash = $2");
+    expect(query.mock.calls[0][1]).toEqual(["cs_test_guest", expect.stringMatching(/^[a-f0-9]{64}$/)]);
   });
 
   it("retires a terminal provider session and reactivates its eligible cart", async () => {
@@ -1094,6 +1316,38 @@ describe("CheckoutRepository", () => {
     expect(String(query.mock.calls[0][0])).toContain(
       "payment_status in ('unpaid', 'checkout_started', 'failed')",
     );
+    expect(query.mock.calls[0][1]).toEqual([orderId, false]);
+  });
+
+  it("limits guarded provider failure to the first unpaid, unbound attempt", async () => {
+    const query = vi.fn(async (_sql: string, _values: unknown[] = []) => ({ rows: [] }));
+    const pool = { connect: vi.fn(), query } as unknown as Pool;
+
+    await new CheckoutRepository(pool).markProviderFailure(orderId, "first_unbound_guest");
+
+    expect(query.mock.calls[0][0]).toContain("payment_status = 'unpaid' and stripe_checkout_session_id is null");
+    expect(query.mock.calls[0][1]).toEqual([orderId, true]);
+  });
+
+  it.each([
+    ["eligible for replay", "failed", null],
+    ["already bound", "unpaid", binding.sessionId],
+    ["settled", "paid", null]
+  ])("does not let the first catalog error retire an order that is %s", async (_, paymentStatus, sessionId) => {
+    const { pool, query } = createPool((sql) => ({
+      rows: sql.includes("from orders o") ? [{
+        cart_id: ids.cart,
+        status: "pending_payment",
+        payment_status: paymentStatus,
+        stripe_checkout_session_id: sessionId
+      }] : []
+    }));
+
+    await expect(new CheckoutRepository(pool).markCatalogUnavailable(orderId, "first_unbound_guest"))
+      .resolves.toEqual({ cartId: ids.cart, cartStatus: null, orderRetired: false });
+    expect(query.mock.calls.map(([sql]) => sql.trim()).map((sql) => sql.split(/\s+/, 1)[0]))
+      .toEqual(["begin", "select", "commit"]);
+    expect(query.mock.calls[1]?.[0]).toContain("for update");
   });
 
   it("atomically records one privacy-safe catalog-unavailable marker", async () => {

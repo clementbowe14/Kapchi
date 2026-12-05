@@ -33,6 +33,13 @@ export class CartConflictError extends Error {
   }
 }
 
+export class CartCheckoutStartedError extends CartConflictError {
+  constructor() {
+    super("Items cannot be added to a cart that has started checkout.");
+    this.name = "CartCheckoutStartedError";
+  }
+}
+
 export class CartIdempotencyConflictError extends CartConflictError {
   constructor() {
     super("This idempotency key was already used for a different cart item.");

@@ -1,8 +1,13 @@
+import { timingSafeEqual } from "node:crypto";
 import { safeErrorDetails } from "../../observability/safe-error.js";
 import {
   CheckoutAlreadyCompleteError,
+  CheckoutCartNotFoundError,
   CheckoutCatalogUnavailableError,
-  CheckoutProviderError
+  CheckoutNeedsReviewError,
+  CheckoutProviderError,
+  CheckoutResumeUnavailableError,
+  GuestCheckoutResumeRequiredError
 } from "./checkout-errors.js";
 import type {
   CheckoutEventFields,
@@ -21,8 +26,17 @@ import type {
   PolicyAssertion,
   CheckoutResult,
   CheckoutStatus,
+  CheckoutStatusOwner,
+  GuestCheckoutAttempt,
+  GuestCheckoutAttemptSigner,
+  GuestCheckoutBinding,
+  GuestCheckoutOwner,
+  GuestCheckoutReplayInput,
   PreparedCheckout
 } from "./checkout-types.js";
+
+type FirstGuestFailureGuard = "first_unbound_guest";
+type ProviderOperation = "create" | "retrieve";
 
 export interface CheckoutRepositoryPort {
   finalizeCheckout(
@@ -33,16 +47,24 @@ export interface CheckoutRepositoryPort {
       sessionId: string;
     },
   ): Promise<void>;
-  markCatalogUnavailable(orderId: string): Promise<CatalogUnavailableDisposition>;
-  markProviderFailure(orderId: string): Promise<void>;
+  markCatalogUnavailable(orderId: string, guard?: FirstGuestFailureGuard): Promise<CatalogUnavailableDisposition>;
+  markProviderFailure(orderId: string, guard?: FirstGuestFailureGuard): Promise<void>;
+  findGuestCheckoutBinding(owner: GuestCheckoutOwner): Promise<GuestCheckoutBinding | null>;
+  getGuestCheckoutReplay(owner: GuestCheckoutOwner): Promise<GuestCheckoutAttempt | null>;
+  canResumeGuestCheckout(
+    owner: GuestCheckoutOwner,
+    binding: GuestCheckoutBinding,
+    sessionExpiresAt?: Date | null,
+  ): Promise<boolean>;
   getCheckoutStatus(
-    context: CheckoutCartOwner,
+    context: CheckoutStatusOwner,
     checkoutSessionId: string,
   ): Promise<CheckoutStatus | null>;
   prepareCheckout(
     context: CheckoutCartOwner,
     contact: CheckoutContact,
     policyAssertion: PolicyAssertion,
+    signAttempt?: GuestCheckoutAttemptSigner,
   ): Promise<PreparedCheckout>;
   retireTerminalCheckout(
     orderId: string,
@@ -92,6 +114,19 @@ function sessionDisposition(session: CheckoutProviderSession, now: Date) {
   return "unusable" as const;
 }
 
+function payableGuestSessionUrl(session: CheckoutProviderSession, now: Date) {
+  if (session.status !== "open" || session.paymentStatus !== "unpaid" ||
+      !session.expiresAt || !(session.expiresAt > now) || !session.url) return null;
+
+  try {
+    const url = new URL(session.url);
+    return url.origin === "https://checkout.stripe.com" && !url.username && !url.password
+      ? url.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function successUrlWithSessionId(successUrl: string) {
   if (successUrl.includes("{CHECKOUT_SESSION_ID}")) {
     return successUrl;
@@ -109,6 +144,21 @@ function successUrlWithSessionId(successUrl: string) {
     : "?";
 
   return `${base}${separator}checkout_session_id={CHECKOUT_SESSION_ID}${fragment}`;
+}
+
+const minimumGuestSessionLifetimeMs = 31 * 60 * 1000;
+
+function matchingGuestFingerprint(expected: string, actual: string) {
+  return /^[a-f0-9]{64}$/.test(expected) && /^[a-f0-9]{64}$/.test(actual) &&
+    timingSafeEqual(Buffer.from(expected, "hex"), Buffer.from(actual, "hex"));
+}
+
+function alreadyComplete(binding: GuestCheckoutBinding) {
+  return new CheckoutAlreadyCompleteError({
+    checkoutSessionId: binding.sessionId,
+    orderId: binding.orderId,
+    publicOrderNumber: binding.publicOrderNumber
+  });
 }
 
 export class CheckoutService {
@@ -131,7 +181,27 @@ export class CheckoutService {
     contact: CheckoutContact,
     policyAssertion: PolicyAssertion,
   ): Promise<CheckoutResult> {
-    let prepared = await this.prepareCheckout(context, contact, policyAssertion);
+    let prepared;
+    try {
+      prepared = await this.prepareCheckout(context, contact, policyAssertion);
+    } catch (error) {
+      if (error instanceof GuestCheckoutResumeRequiredError && "sessionId" in context) {
+        return this.resumeGuestCheckout(context);
+      }
+      throw error;
+    }
+
+    if ("sessionId" in context && (this.provider.fingerprintGuestSession || prepared.guestAttempt)) {
+      if (prepared.existingStripeSessionId) {
+        return this.resumeGuestCheckout(context);
+      }
+      if (!prepared.guestAttempt || prepared.reusedOrder ||
+          prepared.guestAttempt.request.orderId !== prepared.orderId) {
+        throw new CheckoutResumeUnavailableError();
+      }
+      return this.createGuestCheckout(context, prepared.guestAttempt, "first_unbound_guest");
+    }
+
     let session = await this.requestProviderSession(prepared);
     let disposition = sessionDisposition(session, this.clock.now());
 
@@ -157,6 +227,12 @@ export class CheckoutService {
         orderId: prepared.orderId,
         publicOrderNumber: prepared.publicOrderNumber
       });
+    }
+
+    if ("sessionId" in context && !payableGuestSessionUrl(session, this.clock.now())) {
+      // An unusable response is not proof that the provider cannot accept payment.
+      await this.finalize(prepared.orderId, session);
+      throw new CheckoutResumeUnavailableError();
     }
 
     if (disposition === "expired" || disposition === "unusable") {
@@ -204,6 +280,140 @@ export class CheckoutService {
     };
   }
 
+  async resumeGuestCheckout(owner: GuestCheckoutOwner): Promise<CheckoutResult> {
+    let binding = await this.repository.findGuestCheckoutBinding(owner);
+    if (binding) return this.retrieveGuestCheckout(owner, binding);
+
+    if (this.provider.fingerprintGuestSession) {
+      const attempt = await this.repository.getGuestCheckoutReplay(owner);
+      if (attempt) return this.createGuestCheckout(owner, attempt, "guest_replay");
+
+      // Another request may have finalized while we checked unbound eligibility.
+      binding = await this.repository.findGuestCheckoutBinding(owner);
+      if (binding) return this.retrieveGuestCheckout(owner, binding);
+    }
+    throw new CheckoutResumeUnavailableError();
+  }
+
+  private guestProviderInput(request: GuestCheckoutReplayInput) {
+    return {
+      ...request,
+      cancelUrl: this.redirects.cancelUrl,
+      successUrl: successUrlWithSessionId(this.redirects.successUrl)
+    };
+  }
+
+  private async createGuestCheckout(
+    owner: GuestCheckoutOwner,
+    attempt: GuestCheckoutAttempt,
+    mode: FirstGuestFailureGuard | "guest_replay",
+  ): Promise<CheckoutResult> {
+    const input = this.guestProviderInput(attempt.request);
+    const { orderId, expiresAtSeconds } = input;
+    const fields = { authMode: "guest", orderId, providerOperation: "create" } as const;
+
+    const fingerprint = this.provider.fingerprintGuestSession?.(input);
+    if (!fingerprint || !matchingGuestFingerprint(attempt.fingerprint, fingerprint) ||
+        !Number.isSafeInteger(expiresAtSeconds)) {
+      throw new CheckoutResumeUnavailableError();
+    }
+    if (!attempt.awaitingInitialResult) this.observe("info", "checkout.provider.requested", fields);
+    const now = this.clock.now().getTime();
+    if (!(now < attempt.retryUntil.getTime()) ||
+        !(expiresAtSeconds * 1000 - now >= minimumGuestSessionLifetimeMs)) {
+      throw new CheckoutResumeUnavailableError();
+    }
+    // Only a durably failed first request can be replayed. While it is in flight,
+    // keep the customer's Resume action retryable without calling Stripe again.
+    if (attempt.awaitingInitialResult) throw new CheckoutProviderError();
+
+    let created: CheckoutProviderSession;
+    try {
+      created = await this.provider.createSession(input, `cart-checkout:${orderId}`);
+    } catch (error) {
+      return this.handleProviderFailure(orderId, "create", error, mode);
+    }
+
+    this.observe("info", "checkout.provider.succeeded", fields);
+    if (!created.id) throw new CheckoutResumeUnavailableError();
+
+    try {
+      await this.finalize(orderId, created);
+    } catch (error) {
+      if (error instanceof CheckoutCartNotFoundError || error instanceof CheckoutNeedsReviewError) {
+        const status = await this.repository.getCheckoutStatus(owner, created.id);
+        if (status?.orderId === orderId &&
+            ["paid", "partially_refunded", "refunded"].includes(status.paymentStatus)) {
+          throw alreadyComplete({ orderId, publicOrderNumber: status.publicOrderNumber, sessionId: created.id });
+        }
+        throw new CheckoutResumeUnavailableError();
+      }
+      if (mode === "first_unbound_guest") {
+        // The write may have committed even if its response was lost. The guard
+        // leaves an already bound or settled order alone.
+        try {
+          await this.repository.markProviderFailure(orderId, mode);
+        } catch (error) {
+          this.observe("error", "checkout.persistence.failed", {
+            ...safeErrorDetails(error), operation: "mark_provider_failure", orderId
+          });
+        }
+      }
+      throw new CheckoutProviderError();
+    }
+
+    const status = await this.repository.getCheckoutStatus(owner, created.id);
+    if (status?.orderId !== orderId) throw new CheckoutResumeUnavailableError();
+    return this.retrieveGuestCheckout(owner, {
+      orderId,
+      publicOrderNumber: status.publicOrderNumber,
+      sessionId: created.id
+    }, expiresAtSeconds);
+  }
+
+  private async retrieveGuestCheckout(
+    owner: GuestCheckoutOwner,
+    binding: GuestCheckoutBinding,
+    expectedExpiresAtSeconds?: number,
+  ): Promise<CheckoutResult> {
+    let session: CheckoutProviderSession;
+    try {
+      session = await this.provider.retrieveSession(binding.sessionId);
+    } catch (error) {
+      this.observe("error", "checkout.provider.failed", {
+        ...safeErrorDetails(error), orderId: binding.orderId, providerOperation: "retrieve"
+      });
+      throw new CheckoutProviderError();
+    }
+
+    if (session.id !== binding.sessionId) throw new CheckoutResumeUnavailableError();
+    if (sessionDisposition(session, this.clock.now()) === "complete") {
+      const status = await this.repository.getCheckoutStatus(owner, binding.sessionId);
+      if (status?.orderId !== binding.orderId) throw new CheckoutResumeUnavailableError();
+      throw alreadyComplete(binding);
+    }
+
+    const { expiresAt } = session;
+    const url = payableGuestSessionUrl(session, this.clock.now());
+    if (!url || !expiresAt ||
+        (expectedExpiresAtSeconds !== undefined &&
+          expiresAt.getTime() !== expectedExpiresAtSeconds * 1000) ||
+        !await this.repository.canResumeGuestCheckout(owner, binding, expiresAt) ||
+        !(expiresAt > this.clock.now())) {
+      throw new CheckoutResumeUnavailableError();
+    }
+    this.observe("info", expectedExpiresAtSeconds === undefined ? "checkout.provider.session_reused" : "checkout.succeeded", {
+      authMode: "guest", disposition: "reusable", orderId: binding.orderId, providerOperation: "retrieve"
+    });
+    return {
+      checkoutSessionId: binding.sessionId,
+      orderId: binding.orderId,
+      paymentStatus: "checkout_started",
+      publicOrderNumber: binding.publicOrderNumber,
+      url
+    };
+  }
+
   private async prepareCheckout(
     context: CheckoutCartOwner,
     contact: CheckoutContact,
@@ -212,10 +422,16 @@ export class CheckoutService {
     this.observe("info", "checkout.preparation.started");
 
     try {
+      const fingerprintGuestSession = this.provider.fingerprintGuestSession?.bind(this.provider);
+      const signAttempt: GuestCheckoutAttemptSigner | undefined =
+        "sessionId" in context && fingerprintGuestSession
+          ? (request) => fingerprintGuestSession(this.guestProviderInput(request))
+          : undefined;
       const prepared = await this.repository.prepareCheckout(
         context,
         contact,
         policyAssertion,
+        ...(signAttempt ? [signAttempt] as const : []),
       );
       this.observe("info", "checkout.preparation.succeeded", {
         cartId: prepared.cartId,
@@ -242,6 +458,7 @@ export class CheckoutService {
       );
       return prepared;
     } catch (error) {
+      if (error instanceof GuestCheckoutResumeRequiredError) throw error;
       this.observe("error", "checkout.preparation.failed", {
         ...safeErrorDetails(error),
         operation: "prepare"
@@ -280,19 +497,25 @@ export class CheckoutService {
       });
       return session;
     } catch (error) {
-      const catalogUnavailable =
-        error instanceof CheckoutProviderPriceUnavailableError;
-      this.observe(
-        "error",
-        catalogUnavailable
-          ? "checkout.catalog.unavailable"
-          : "checkout.provider.failed",
-        {
-          ...fields,
-          ...safeErrorDetails(error)
-        },
-      );
+      return this.handleProviderFailure(prepared.orderId, providerOperation, error);
+    }
+  }
 
+  private async handleProviderFailure(
+    orderId: string,
+    providerOperation: ProviderOperation,
+    error: unknown,
+    mode?: FirstGuestFailureGuard | "guest_replay",
+  ): Promise<never> {
+    const catalogUnavailable = error instanceof CheckoutProviderPriceUnavailableError;
+    this.observe(
+      "error",
+      catalogUnavailable ? "checkout.catalog.unavailable" : "checkout.provider.failed",
+      { orderId, providerOperation, ...safeErrorDetails(error) },
+    );
+
+    if (mode !== "guest_replay") {
+      const guard: [FirstGuestFailureGuard?] = mode ? [mode] : [];
       const persistenceOperation = catalogUnavailable
         ? "mark_catalog_unavailable"
         : "mark_provider_failure";
@@ -300,34 +523,32 @@ export class CheckoutService {
       try {
         if (catalogUnavailable) {
           const disposition = await this.repository.markCatalogUnavailable(
-            prepared.orderId,
+            orderId,
+            ...guard,
           );
           this.observe("warn", "checkout.catalog.retired", {
             cartId: disposition.cartId ?? undefined,
             cartStatus: disposition.cartStatus ?? undefined,
-            orderId: prepared.orderId,
+            orderId,
             resultCode: disposition.orderRetired
               ? "CATALOG_ORDER_RETIRED"
               : "CATALOG_ORDER_ALREADY_RETIRED"
           });
         } else {
-          await this.repository.markProviderFailure(prepared.orderId);
+          await this.repository.markProviderFailure(orderId, ...guard);
         }
       } catch (persistenceError) {
         this.observe("error", "checkout.persistence.failed", {
           ...safeErrorDetails(persistenceError),
           operation: persistenceOperation,
-          orderId: prepared.orderId
+          orderId
         });
         throw persistenceError;
       }
-
-      if (catalogUnavailable) {
-        throw new CheckoutCatalogUnavailableError();
-      }
-
-      throw new CheckoutProviderError();
     }
+
+    if (catalogUnavailable) throw new CheckoutCatalogUnavailableError();
+    throw new CheckoutProviderError();
   }
 
   private async retire(

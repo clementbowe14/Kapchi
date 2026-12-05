@@ -101,7 +101,7 @@ function createDatabaseMock() {
       return { rows: [] };
     }
 
-    if (text.includes("select id, currency, subtotal_cents, expires_at")) {
+    if (text.includes("from carts c") && text.includes("c.id = $1")) {
       return {
         rows: cartId
           ? [
@@ -110,6 +110,7 @@ function createDatabaseMock() {
                 expires_at: expiresAt,
                 id: cartId,
                 revision: 0,
+                status: "active",
                 subtotal_cents: 0
               }
             ]
@@ -173,6 +174,11 @@ function createMutationDatabaseMock(deleting = false) {
 
     if (["begin", "commit", "rollback"].includes(text)) {
       return { rows: [] };
+    }
+    if (text.includes("as active_cart_id")) {
+      return {
+        rows: [{ active_cart_id: ids.cart, has_settled_checkout: false, unresolved_checkout: false }]
+      };
     }
     if (
       text.includes("from carts") &&

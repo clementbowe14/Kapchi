@@ -1,5 +1,6 @@
 import type { Pool, PoolClient, QueryResultRow } from "pg";
 import {
+  GUEST_CART_PENDING_ORDER_SQL,
   MAX_CART_SUBTOTAL_CENTS,
   MAX_GUEST_CART_ITEMS,
   type GuestCartContext,
@@ -7,6 +8,7 @@ import {
   type GuestCartValidationStatus
 } from "./guest-session.js";
 import {
+  CartCheckoutStartedError,
   CartConflictError,
   CartItemNotFoundError,
   CartNotFoundError,
@@ -33,6 +35,10 @@ type CartRow = QueryResultRow & {
   id: string;
   revision: number;
   subtotal_cents: number;
+};
+
+type GuestCartRow = CartRow & {
+  status: "active" | "checkout_started";
 };
 
 type AddIdempotencyRow = QueryResultRow & {
@@ -266,23 +272,33 @@ export class CartRepository {
     }
   }
 
-  async lockGuestCart(client: Queryable, context: GuestCartContext) {
-    const result = await client.query<CartRow>(
+  async lockGuestCart(
+    client: Queryable,
+    context: GuestCartContext,
+    mutation: "add" | "edit" = "edit",
+  ) {
+    // For add, keep checkout_started visible after PostgreSQL rechecks a waited-on row.
+    const result = await client.query<GuestCartRow>(
       `
-        select id, currency, subtotal_cents, expires_at, revision
+        select id, currency, subtotal_cents, expires_at, revision, status
         from carts
         where id = $1
           and guest_token_hash = $2
-          and status = 'active'
-          and expires_at > now()
+          and (
+            (status = 'active' and expires_at > now())
+            or ($3::boolean and status = 'checkout_started')
+          )
         for update
       `,
-      [context.cartId, context.sessionId],
+      [context.cartId, context.sessionId, mutation === "add"],
     );
 
     const cart = result.rows[0];
     if (!cart) {
       throw new CartNotFoundError();
+    }
+    if (cart.status === "checkout_started") {
+      throw new CartCheckoutStartedError();
     }
 
     return cart;
@@ -936,22 +952,26 @@ export class CartRepository {
   async loadGuestView(context: GuestCartContext): Promise<GuestCartView> {
     return this.withReadSnapshot(async (client) => {
       const cart = await this.loadGuestCartShell(context, client);
-      return this.loadLockedGuestView(client, cart);
+      const view = await this.loadLockedGuestView(client, cart);
+      return cart.status === "checkout_started" ? { ...view, checkoutPending: true } : view;
     });
   }
 
-  async loadGuestCartShell(
+  private async loadGuestCartShell(
     context: GuestCartContext,
-    queryable: Queryable = this.pool,
+    queryable: Queryable,
   ) {
-    const cartResult = await queryable.query<CartRow>(
+    const cartResult = await queryable.query<GuestCartRow>(
       `
-        select id, currency, subtotal_cents, expires_at, revision
-        from carts
-        where id = $1
-          and guest_token_hash = $2
-          and status = 'active'
-          and expires_at > now()
+        select c.id, currency, subtotal_cents, expires_at, revision, status
+        from carts c
+        where c.id = $1
+          and c.guest_token_hash = $2
+          and c.expires_at > now()
+          and (
+            c.status = 'active'
+            or (c.status = 'checkout_started' and ${GUEST_CART_PENDING_ORDER_SQL})
+          )
         limit 1
       `,
       [context.cartId, context.sessionId],

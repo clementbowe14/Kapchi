@@ -1,3 +1,4 @@
+import { createHmac } from "node:crypto";
 import { describe, expect, it, vi } from "vitest";
 import {
   CheckoutProviderPriceUnavailableError,
@@ -79,6 +80,60 @@ describe("StripeCheckoutProvider", () => {
       status: "complete",
       url: null
     });
+  });
+
+  it("MACs the actual outgoing guest parameters and canonicalizes reordered lines", async () => {
+    const create = vi.fn(async (_params: unknown, _options: unknown) => ({ id: "cs_test_123" }));
+    const stripe = { checkout: { sessions: { create } } } as never;
+    const scope = { secretKey: "sk_test_checkout_scope", apiVersion: "2026-02-25.clover" };
+    const provider = new StripeCheckoutProvider(stripe, scope);
+    const input = {
+      ...checkoutInput,
+      expiresAtSeconds: 1_786_105_800,
+      lines: [
+        { quantity: 3, stripePriceId: "price_B" },
+        { quantity: 2, stripePriceId: "price_A" },
+        { quantity: 1, stripePriceId: "price_A" }
+      ]
+    };
+    const reordered = { ...input, lines: [...input.lines].reverse() };
+    const key = "cart-checkout:order-123";
+
+    await provider.createSession(input, key);
+    await new StripeCheckoutProvider(stripe, scope).createSession(reordered, key);
+
+    const [[params, options], replay] = create.mock.calls;
+    expect(replay).toEqual([params, options]);
+    expect(params).toMatchObject({
+      expires_at: input.expiresAtSeconds,
+      line_items: [
+        { quantity: 1, price: "price_A" },
+        { quantity: 2, price: "price_A" },
+        { quantity: 3, price: "price_B" }
+      ]
+    });
+    expect(input.lines[0]).toEqual({ quantity: 3, stripePriceId: "price_B" });
+
+    const fingerprint = provider.fingerprintGuestSession!(input);
+    expect(fingerprint).toBe(createHmac("sha256", scope.secretKey)
+      .update(JSON.stringify(["kapchi-guest-checkout-v1", scope.apiVersion, params]))
+      .digest("hex"));
+    expect(provider.fingerprintGuestSession!(reordered)).toBe(fingerprint);
+    for (const changed of [
+      { ...input, cancelUrl: "https://kapchi.test/other" },
+      { ...input, successUrl: "https://kapchi.test/other" },
+      { ...input, customerEmail: "different@example.com" },
+      { ...input, expiresAtSeconds: input.expiresAtSeconds + 1 },
+      { ...input, lines: [{ ...input.lines[0], quantity: 4 }] }
+    ]) {
+      expect(provider.fingerprintGuestSession!(changed)).not.toBe(fingerprint);
+    }
+    for (const changed of [
+      { ...scope, secretKey: "sk_test_rotated" },
+      { ...scope, apiVersion: "2026-11-18.endive" }
+    ]) {
+      expect(new StripeCheckoutProvider(stripe, changed).fingerprintGuestSession!(input)).not.toBe(fingerprint);
+    }
   });
 
   it.each([

@@ -111,6 +111,13 @@ describe("checkout helpers", () => {
     });
   });
 
+  it("recognizes a pending cart only for the explicit boolean marker", () => {
+    const cart = { items: [], subtotalCents: 0 };
+    expect(parseCartView({ ...cart, checkoutPending: true }).checkoutPending).toBe(true);
+    expect(parseCartView({ ...cart, checkoutPending: "true" }).checkoutPending).toBeUndefined();
+    expect(parseCartView(cart).checkoutPending).toBeUndefined();
+  });
+
   it("maps retryable provider failures to customer-safe copy", () => {
     const error = new CheckoutApiError(
       "CHECKOUT_PROVIDER_ERROR",

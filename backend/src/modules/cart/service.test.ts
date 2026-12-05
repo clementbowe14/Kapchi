@@ -333,7 +333,8 @@ describe("CartService guest mutations", () => {
     const lockCall = calls.find(({ sql }) => sql.includes("from carts"));
     expect(lockCall?.values).toEqual([
       ids.cart,
-      createHash("sha256").update(sessionId).digest("hex")
+      createHash("sha256").update(sessionId).digest("hex"),
+      true
     ]);
     const insertCall = calls.find(({ sql }) => sql.includes("insert into cart_items"));
     expect(insertCall?.values[6]).toBe(8500);

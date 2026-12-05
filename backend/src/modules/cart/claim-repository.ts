@@ -389,21 +389,30 @@ export class CartClaimRepository {
   }
 
   private async lockGuestCart(client: Queryable, context: GuestCartContext) {
-    const result = await client.query<CartRow>(
+    const result = await client.query<CartRow & { status: string }>(
       `
         select
           id, user_id, authenticated_user_id, currency, subtotal_cents, expires_at,
-          revision
+          revision, status
         from carts
         where id = $1
           and guest_token_hash = $2
-          and status = 'active'
-          and expires_at > now()
+          and (
+            (status = 'active' and expires_at > now())
+            or status = 'checkout_started'
+          )
         for update
       `,
       [context.cartId, hashSessionId(context.sessionId)],
     );
-    return result.rows[0] ?? null;
+
+    // After waiting for checkout's lock, PostgreSQL rechecks the row predicate.
+    // Keep checkout_started in that predicate so it cannot look like a missing cart.
+    const cart = result.rows[0];
+    if (cart?.status === "checkout_started") {
+      throw new CartClaimConflictError("A cart that has started checkout cannot be claimed.");
+    }
+    return cart ?? null;
   }
 
   private async assignAuthenticatedOwner(

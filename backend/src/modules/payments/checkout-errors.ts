@@ -25,6 +25,22 @@ export class CheckoutProviderError extends Error {
   }
 }
 
+export class CheckoutResumeUnavailableError extends Error {
+  readonly code = "CHECKOUT_RESUME_UNAVAILABLE";
+
+  constructor() {
+    super("This checkout cannot be resumed. Refresh your cart or contact Kapchi support.");
+    this.name = "CheckoutResumeUnavailableError";
+  }
+}
+
+export class GuestCheckoutResumeRequiredError extends Error {
+  constructor() {
+    super("This guest cart already has a checkout in progress.");
+    this.name = "GuestCheckoutResumeRequiredError";
+  }
+}
+
 export class CheckoutCatalogUnavailableError extends Error {
   readonly code = "CHECKOUT_CATALOG_UNAVAILABLE";
 

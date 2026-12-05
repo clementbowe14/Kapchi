@@ -3,6 +3,8 @@ import { Buffer } from "node:buffer";
 import type { FastifyReply, FastifyRequest } from "fastify";
 import { config } from "../../config/index.js";
 import { safeErrorDetails } from "../../observability/safe-error.js";
+import { CartClaimConflictError } from "./claim-errors.js";
+import { CartCheckoutStartedError } from "./errors.js";
 
 export const GUEST_SESSION_COOKIE = "session_id";
 export const GUEST_SESSION_TTL_SECONDS = 60 * 60 * 24 * 7;
@@ -58,6 +60,30 @@ export type GuestCartContext = {
   cartId: string;
   sessionId: string;
 };
+
+export type GuestCartReadContext = GuestCartContext & {
+  checkoutStarted: boolean;
+  checkoutPending: boolean;
+};
+
+const SETTLED_PAYMENT_STATUSES_SQL = "('paid', 'partially_refunded', 'refunded')";
+const CHECKOUT_CART_STATUSES_SQL = "('checkout_started', 'converted')";
+
+// Both the cookie lookup and the cart snapshot use the same order eligibility.
+// The caller checks the status (and, for display, the expiration) of carts c.
+export const GUEST_CART_PENDING_ORDER_SQL = `
+  exists (
+    select 1 from orders o
+    where o.cart_id = c.id
+      and o.status = 'pending_payment'
+      and o.payment_status in ('unpaid', 'checkout_started', 'failed')
+  )
+  and not exists (
+    select 1 from orders o
+    where o.cart_id = c.id
+      and o.payment_status in ${SETTLED_PAYMENT_STATUSES_SQL}
+  )
+`;
 
 export function hashSessionId(sessionId: string) {
   return createHash("sha256").update(sessionId).digest("hex");
@@ -157,7 +183,7 @@ function setGuestSessionCookie(reply: FastifyReply, sessionId: string) {
   );
 }
 
-async function createGuestCartContext(
+export async function createGuestCartContext(
   request: FastifyRequest,
   reply: FastifyReply,
 ): Promise<GuestCartContext> {
@@ -355,9 +381,12 @@ export async function getOrCreateGuestCartContext(
   const sessionId = request.cookies[GUEST_SESSION_COOKIE];
 
   if (isValidSessionId(sessionId)) {
-    const context = await resolveGuestCartContext(request, sessionId);
-    if (context) {
-      return context;
+    const state = await getGuestCartMutationState(request, sessionId);
+    if (state?.unresolved_checkout) {
+      throw new CartCheckoutStartedError();
+    }
+    if (state?.active_cart_id) {
+      return { cartId: state.active_cart_id, sessionId };
     }
   }
 
@@ -376,63 +405,120 @@ export async function getGuestCartContext(
   return resolveGuestCartContext(request, sessionId);
 }
 
-export async function getGuestCartSessionContext(
+/** Resolves cookie ownership without Redis, ahead of checkout history used only to preserve the cookie. */
+export async function getGuestCartReadContext(
   request: FastifyRequest,
-): Promise<GuestCartContext | null> {
+): Promise<GuestCartReadContext | null> {
   const sessionId = request.cookies[GUEST_SESSION_COOKIE];
 
   if (!isValidSessionId(sessionId)) {
     return null;
   }
 
-  const result = await request.server.pg.query<{ id: string }>(
+  const result = await request.server.pg.query<{
+    id: string;
+    checkout_started: boolean;
+    checkout_pending: boolean;
+  }>(
     `
-      select id
-      from carts
-      where guest_token_hash = $1
+      select
+        c.id,
+        (c.status = 'active' and c.expires_at > now()) is not true as checkout_started,
+        case when c.status = 'checkout_started' and c.expires_at > now()
+          then ${GUEST_CART_PENDING_ORDER_SQL}
+          else false
+        end as checkout_pending
+      from carts c
+      where c.guest_token_hash = $1
         and (
-          (status = 'active' and expires_at > now())
-          or status = 'checkout_started'
+          (c.status = 'active' and c.expires_at > now())
+          or c.status in ${CHECKOUT_CART_STATUSES_SQL}
+          or exists (
+            select 1 from orders o
+            where o.cart_id = c.id
+              and (o.status <> 'cancelled' or o.payment_status in ${SETTLED_PAYMENT_STATUSES_SQL})
+          )
         )
-      order by created_at desc, id desc
+      order by ((c.status = 'active' and c.expires_at > now()) is true) desc,
+        checkout_pending desc, c.created_at desc, c.id desc
       limit 1
     `,
     [hashSessionId(sessionId)],
   );
-  const cartId = result.rows[0]?.id;
+  const cart = result.rows[0];
 
-  if (!cartId) {
-    return null;
-  }
+  return cart
+    ? {
+        cartId: cart.id,
+        sessionId,
+        checkoutStarted: cart.checkout_started,
+        checkoutPending: cart.checkout_pending
+      }
+    : null;
+}
 
-  return {
-    cartId,
-    sessionId
-  };
+export function getGuestSessionId(request: Pick<FastifyRequest, "cookies">): string | null {
+  const sessionId = request.cookies[GUEST_SESSION_COOKIE];
+  return isValidSessionId(sessionId) ? sessionId : null;
 }
 
 export async function getGuestCartClaimContext(
   request: FastifyRequest,
-): Promise<GuestCartContext | null> {
+) {
   const sessionId = request.cookies[GUEST_SESSION_COOKIE];
-
   if (!isValidSessionId(sessionId)) {
-    return null;
+    return { guestContext: null, preserveCookie: false };
   }
 
-  const result = await request.server.pg.query<{ id: string }>(
+  const state = await getGuestCartMutationState(request, sessionId);
+  if (state?.unresolved_checkout) {
+    throw new CartClaimConflictError("A cart that has started checkout cannot be claimed.");
+  }
+  return {
+    guestContext: state?.active_cart_id
+      ? { cartId: state.active_cart_id, sessionId }
+      : null,
+    preserveCookie: state?.has_settled_checkout === true
+  };
+}
+
+async function getGuestCartMutationState(request: FastifyRequest, sessionId: string) {
+  // Check every owned cart. A settled order on one cannot make another checkout safe.
+  const result = await request.server.pg.query<{
+    active_cart_id: string | null;
+    has_settled_checkout: boolean;
+    unresolved_checkout: boolean;
+  }>(
     `
-      select id
-      from carts
-      where guest_token_hash = $1
-        and status = 'active'
-        and expires_at > now()
-      order by created_at desc, id desc
-      limit 1
+      with owned as (
+        select id, status, expires_at, created_at
+        from carts
+        where guest_token_hash = $1
+      ), order_history as (
+        select o.cart_id,
+          bool_or(o.payment_status in ${SETTLED_PAYMENT_STATUSES_SQL}) as settled,
+          bool_or(
+            o.payment_status not in ${SETTLED_PAYMENT_STATUSES_SQL}
+            and o.status <> 'cancelled'
+          ) as unresolved
+        from owned c
+        join orders o on o.cart_id = c.id
+        group by o.cart_id
+      )
+      select
+        (
+          select id from owned where status = 'active' and expires_at > now()
+          order by created_at desc, id desc
+          limit 1
+        ) as active_cart_id,
+        coalesce(bool_or(h.settled), false) as has_settled_checkout,
+        coalesce(bool_or(
+          h.unresolved or (c.status in ${CHECKOUT_CART_STATUSES_SQL} and h.settled is not true)
+        ), false) as unresolved_checkout
+      from owned c
+      left join order_history h on h.cart_id = c.id
     `,
     [hashSessionId(sessionId)],
   );
-  const cartId = result.rows[0]?.id;
-
-  return cartId ? { cartId, sessionId } : null;
+  return result.rows[0] ?? null;
 }
