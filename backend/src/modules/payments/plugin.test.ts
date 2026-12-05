@@ -205,6 +205,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     const repository = {
       finalizeCheckout: vi.fn(),
       findGuestCheckoutBinding: vi.fn(),
+      getGuestCheckoutReplay: vi.fn(),
       canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus: vi.fn(),
       markCatalogUnavailable: vi.fn(),
@@ -305,6 +306,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     const repository = {
       finalizeCheckout: vi.fn(),
       findGuestCheckoutBinding: vi.fn(),
+      getGuestCheckoutReplay: vi.fn(),
       canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus: vi.fn(),
       markCatalogUnavailable: vi.fn(),
@@ -475,6 +477,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     const repository = {
       finalizeCheckout: vi.fn(),
       findGuestCheckoutBinding: vi.fn(),
+      getGuestCheckoutReplay: vi.fn(),
       canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus: vi.fn(),
       markCatalogUnavailable: vi.fn(),
@@ -534,6 +537,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     const repository = {
       finalizeCheckout: vi.fn(),
       findGuestCheckoutBinding: vi.fn(),
+      getGuestCheckoutReplay: vi.fn(),
       canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus: vi.fn(),
       markCatalogUnavailable: vi.fn(),
@@ -603,6 +607,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     const repository = {
       finalizeCheckout: vi.fn(),
       findGuestCheckoutBinding: vi.fn(),
+      getGuestCheckoutReplay: vi.fn(),
       canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus: vi.fn(),
       markCatalogUnavailable: vi.fn(),
@@ -877,6 +882,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     const repository = {
       finalizeCheckout: vi.fn(),
       findGuestCheckoutBinding: vi.fn(),
+      getGuestCheckoutReplay: vi.fn(),
       canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus,
       markCatalogUnavailable: vi.fn(),
@@ -938,6 +944,7 @@ describe("paymentsPlugin Stripe webhooks", () => {
     const repository = {
       finalizeCheckout: vi.fn(),
       findGuestCheckoutBinding: vi.fn(),
+      getGuestCheckoutReplay: vi.fn(),
       canResumeGuestCheckout: vi.fn(),
       getCheckoutStatus,
       markCatalogUnavailable: vi.fn(),

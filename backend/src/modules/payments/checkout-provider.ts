@@ -1,5 +1,6 @@
+import { createHmac } from "node:crypto";
 import type Stripe from "stripe";
-import type { CheckoutLine } from "./checkout-types.js";
+import type { GuestCheckoutReplayInput } from "./checkout-types.js";
 
 export type CheckoutProviderSession = {
   customerId: string | null;
@@ -10,15 +11,16 @@ export type CheckoutProviderSession = {
   url: string | null;
 };
 
-export type CreateCheckoutProviderSession = {
+export type CreateCheckoutProviderSession = Omit<GuestCheckoutReplayInput, "expiresAtSeconds"> & {
   cancelUrl: string;
-  customerEmail: string;
-  lines: Pick<CheckoutLine, "quantity" | "stripePriceId">[];
-  orderId: string;
+  expiresAtSeconds?: number;
   successUrl: string;
 };
 
+type CreateGuestCheckoutProviderSession = CreateCheckoutProviderSession & GuestCheckoutReplayInput;
+
 export interface CheckoutProvider {
+  readonly fingerprintGuestSession?: (input: CreateGuestCheckoutProviderSession) => string;
   createSession(
     input: CreateCheckoutProviderSession,
     idempotencyKey: string,
@@ -27,6 +29,11 @@ export interface CheckoutProvider {
 }
 
 export type StripePaymentsClient = Pick<Stripe, "checkout" | "webhooks">;
+export type StripeCheckoutScope = {
+  secretKey: string;
+  apiVersion: string;
+};
+
 
 type StripeErrorDetails = {
   code?: unknown;
@@ -74,8 +81,49 @@ function toProviderSession(
   };
 }
 
+function serializeCheckoutSession(
+  input: CreateCheckoutProviderSession,
+): Stripe.Checkout.SessionCreateParams {
+  const lineItems = input.lines.map((line) => ({
+    price: line.stripePriceId,
+    quantity: line.quantity
+  }));
+  if (input.expiresAtSeconds !== undefined) {
+    lineItems.sort((a, b) => {
+      if (a.price !== b.price) return a.price < b.price ? -1 : 1;
+      return a.quantity - b.quantity;
+    });
+  }
+
+  return {
+    cancel_url: input.cancelUrl,
+    client_reference_id: input.orderId,
+    customer_email: input.customerEmail,
+    ...(input.expiresAtSeconds === undefined ? {} : { expires_at: input.expiresAtSeconds }),
+    line_items: lineItems,
+    metadata: { order_id: input.orderId },
+    mode: "payment",
+    payment_intent_data: {
+      metadata: { order_id: input.orderId }
+    },
+    shipping_address_collection: {
+      allowed_countries: ["US"]
+    },
+    success_url: input.successUrl
+  };
+}
+
 export class StripeCheckoutProvider implements CheckoutProvider {
-  constructor(private readonly stripe: Pick<Stripe, "checkout">) {}
+  readonly fingerprintGuestSession?: (input: CreateGuestCheckoutProviderSession) => string;
+
+  constructor(private readonly stripe: Pick<Stripe, "checkout">, scope?: StripeCheckoutScope) {
+    if (scope) {
+      const { apiVersion, secretKey } = scope;
+      this.fingerprintGuestSession = (input) => createHmac("sha256", secretKey)
+        .update(JSON.stringify(["kapchi-guest-checkout-v1", apiVersion, serializeCheckoutSession(input)]))
+        .digest("hex");
+    }
+  }
 
   async createSession(
     input: CreateCheckoutProviderSession,
@@ -83,24 +131,7 @@ export class StripeCheckoutProvider implements CheckoutProvider {
   ) {
     try {
       const session = await this.stripe.checkout.sessions.create(
-        {
-          cancel_url: input.cancelUrl,
-          client_reference_id: input.orderId,
-          customer_email: input.customerEmail,
-          line_items: input.lines.map((line) => ({
-            price: line.stripePriceId,
-            quantity: line.quantity
-          })),
-          metadata: { order_id: input.orderId },
-          mode: "payment",
-          payment_intent_data: {
-            metadata: { order_id: input.orderId }
-          },
-          shipping_address_collection: {
-            allowed_countries: ["US"]
-          },
-          success_url: input.successUrl
-        },
+        serializeCheckoutSession(input),
         { idempotencyKey },
       );
 

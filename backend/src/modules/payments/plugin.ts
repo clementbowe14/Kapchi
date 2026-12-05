@@ -312,7 +312,7 @@ export function createPaymentsPlugin(
       new CheckoutRepository(fastify.pg);
     const provider =
       dependencies.checkoutProviderFactory?.(stripe) ??
-      new StripeCheckoutProvider(stripe);
+      new StripeCheckoutProvider(stripe, config.payments.stripe);
     const observerFactory =
       dependencies.observerFactory ?? createCheckoutObserver;
     const checkoutServiceFactory =

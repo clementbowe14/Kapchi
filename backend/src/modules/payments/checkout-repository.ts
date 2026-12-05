@@ -25,6 +25,8 @@ import type {
   CheckoutReviewIssue,
   CheckoutStatus,
   CheckoutStatusOwner,
+  GuestCheckoutAttempt,
+  GuestCheckoutAttemptSigner,
   GuestCheckoutBinding,
   GuestCheckoutOwner,
   PreparedCheckout
@@ -35,6 +37,7 @@ type CartRow = QueryResultRow & {
   currency: string;
   customer_contact_id: string | null;
   customer_id: string | null;
+  expires_at: Date | null;
   id: string;
   revision: number;
   status: "active" | "checkout_started";
@@ -68,6 +71,7 @@ type CartItemRow = QueryResultRow & {
   fabric_reservation_id: string | null;
   fabric_reservation_order_id: string | null;
   fabric_reservation_cart_id: string | null;
+  fabric_reservation_expires_at: Date | null;
   fabric_reservation_quantity: number | null;
   fabric_reservation_fabric_id: string | null;
   fabric_reservation_unexpired: boolean | null;
@@ -126,12 +130,6 @@ type RetiredOrderRow = QueryResultRow & {
   stripe_checkout_session_id: string | null;
 };
 
-type CatalogFailureOrderRow = QueryResultRow & {
-  cart_id: string | null;
-  payment_status: string;
-  status: string;
-};
-
 type CatalogFailureCartRow = QueryResultRow & {
   authenticated_user_id: string | null;
   cart_recoverable: boolean;
@@ -142,10 +140,62 @@ type CatalogFailureCartRow = QueryResultRow & {
 
 type Queryable = Pick<PoolClient, "query">;
 
+type GuestCheckoutCandidate = Omit<GuestCheckoutBinding, "sessionId"> & {
+  cartExpiresAt: Date;
+  cartRevision: number;
+  customerEmail: string | null;
+  hasCatalogFailure: boolean;
+  hasPolicy: boolean;
+  paymentStatus: string;
+  sessionId: string | null;
+  snapshotTime: Date;
+};
+
+type GuestCheckoutMarker = {
+  cartRevision: number;
+  expiresAtSeconds: number;
+  fingerprint: string;
+  version: 1;
+};
+
+type CheckoutCatalogLine = Pick<CartItemRow,
+  "currency" | "fabric_id" | "listing_id" | "listing_price_variant_id" |
+  "quantity" | "stripe_price_id" | "stripe_product_id" | "unit_amount_cents"
+>;
+
+const guestRetryWindowMs = 15 * 60 * 1_000;
+const guestMinimumSessionLifetimeMs = 31 * 60 * 1_000;
+const guestMaximumSessionLifetimeMs = 23 * 60 * 60 * 1_000;
+
 const catalogUnavailableEventMetadata = Object.freeze({
   reason: "missing_checkout_line_item_price",
   source: "stripe_checkout_session"
 });
+
+function parseGuestCheckoutMarker(value: unknown): GuestCheckoutMarker | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const { cartRevision, expiresAtSeconds, fingerprint, version } = value as Record<string, unknown>;
+  if (version !== 1 ||
+      typeof cartRevision !== "number" || !Number.isSafeInteger(cartRevision) || cartRevision < 0 ||
+      typeof expiresAtSeconds !== "number" || !Number.isSafeInteger(expiresAtSeconds) || expiresAtSeconds <= 0 ||
+      typeof fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(fingerprint)) return null;
+  return { cartRevision, expiresAtSeconds, fingerprint, version };
+}
+
+function guestCheckoutDeadline(cartExpiresAt: Date | null, items: CartItemRow[]) {
+  return Math.min(
+    cartExpiresAt?.getTime() ?? -Infinity,
+    ...items.filter((item) => item.fabric_id !== null)
+      .map((item) => item.fabric_reservation_expires_at?.getTime() ?? -Infinity),
+  );
+}
+
+function catalogLineKey(line: CheckoutCatalogLine) {
+  return JSON.stringify([
+    line.listing_id, line.listing_price_variant_id, line.stripe_price_id, line.stripe_product_id,
+    line.fabric_id, line.quantity, line.unit_amount_cents, line.currency,
+  ]);
+}
 
 function customizationLines(payload: unknown) {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
@@ -334,14 +384,15 @@ export class CheckoutRepository {
     }
   }
 
-  private async loadGuestCheckoutBinding(client: Queryable, owner: GuestCheckoutOwner) {
-    const result = await client.query<Omit<GuestCheckoutBinding, "sessionId"> & {
-      sessionId: string | null;
-      hasPolicy: boolean;
-    }>(
+  private async loadGuestCheckoutCandidate(client: Queryable, owner: GuestCheckoutOwner) {
+    const result = await client.query<GuestCheckoutCandidate>(
       `select o.id as "orderId", o.public_order_number as "publicOrderNumber",
               o.stripe_checkout_session_id as "sessionId",
-              (policy.order_id is not null) as "hasPolicy"
+              o.payment_status as "paymentStatus", o.customer_email as "customerEmail",
+              c.revision as "cartRevision", c.expires_at as "cartExpiresAt", now() as "snapshotTime",
+              (policy.order_id is not null) as "hasPolicy",
+              exists (select 1 from order_events failure where failure.order_id = o.id
+                and failure.event_type = 'checkout.catalog_unavailable') as "hasCatalogFailure"
        from carts c
        join orders o on o.cart_id = c.id
        left join order_policy_assertions policy on policy.order_id = o.id
@@ -352,62 +403,163 @@ export class CheckoutRepository {
          and o.payment_status in ('unpaid', 'checkout_started', 'failed')
          and not exists (select 1 from orders settled where settled.cart_id = c.id
            and settled.payment_status in ('paid', 'partially_refunded', 'refunded'))
-         and not exists (select 1 from order_events failure where failure.order_id = o.id
-           and failure.event_type = 'checkout.catalog_unavailable')
        limit 2`,
       [owner.cartId, hashSessionId(owner.sessionId), owner.expectedRevision ?? null],
     );
     const [candidate] = result.rows;
-    if (result.rows.length !== 1 || !candidate?.sessionId || !candidate.hasPolicy) return null;
+    // Count unresolved orders before requiring a marker, policy, or binding.
+    return result.rows.length === 1 && candidate.hasPolicy && !candidate.hasCatalogFailure
+      ? candidate : null;
+  }
+
+  async findGuestCheckoutBinding(owner: GuestCheckoutOwner) {
+    const candidate = await this.loadGuestCheckoutCandidate(this.pool, owner);
+    if (!candidate?.sessionId) return null;
     const { orderId, publicOrderNumber, sessionId } = candidate;
     return { orderId, publicOrderNumber, sessionId } satisfies GuestCheckoutBinding;
   }
 
-  async findGuestCheckoutBinding(owner: GuestCheckoutOwner) {
-    return this.loadGuestCheckoutBinding(this.pool, owner);
+  async getGuestCheckoutReplay(owner: GuestCheckoutOwner): Promise<GuestCheckoutAttempt | null> {
+    return this.withTransaction(async (client) => {
+      const candidate = await this.loadGuestCheckoutCandidate(client, owner);
+      if (!candidate?.customerEmail || candidate.paymentStatus !== "failed" || candidate.sessionId !== null) {
+        return null;
+      }
+
+      const marker = await this.loadGuestCheckoutMarker(client, candidate.orderId);
+      if (!marker || marker.cartRevision !== candidate.cartRevision) return null;
+      const now = candidate.snapshotTime.getTime();
+      if (now >= marker.retryUntil.getTime() ||
+          marker.expiresAtSeconds * 1_000 - now < guestMinimumSessionLifetimeMs) return null;
+
+      const { customerEmail, orderId } = candidate;
+      const items = await this.loadEligibleGuestCartItems(client, owner.cartId);
+      if (!items || marker.expiresAtSeconds * 1_000 > guestCheckoutDeadline(candidate.cartExpiresAt, items)) {
+        return null;
+      }
+      const savedLines = await this.loadMatchingGuestOrderLines(client, orderId, items);
+      if (!savedLines || !await this.hasExactGuestReservations(client, owner.cartId, orderId, items, savedLines)) {
+        return null;
+      }
+
+      return {
+        request: {
+          customerEmail,
+          expiresAtSeconds: marker.expiresAtSeconds,
+          lines: savedLines.map((line) => ({ quantity: line.quantity, stripePriceId: line.stripe_price_id! })),
+          orderId
+        },
+        fingerprint: marker.fingerprint,
+        retryUntil: marker.retryUntil
+      };
+    }, true);
   }
 
-  async canResumeGuestCheckout(owner: GuestCheckoutOwner, binding: GuestCheckoutBinding) {
+  async canResumeGuestCheckout(
+    owner: GuestCheckoutOwner,
+    binding: GuestCheckoutBinding,
+    sessionExpiresAt?: Date | null,
+  ) {
     // Recheck the binding and current item eligibility together after the provider read.
     return this.withTransaction(async (client) => {
-      const current = await this.loadGuestCheckoutBinding(client, owner);
+      const current = await this.loadGuestCheckoutCandidate(client, owner);
       if (!current || current.orderId !== binding.orderId || current.sessionId !== binding.sessionId) {
         return false;
       }
 
-      const items = await this.loadCartItems(client, owner.cartId);
-      if (items.length === 0 ||
-          new Set(items.map((item) => item.cart_item_id)).size !== items.length ||
-          items.some((item) => validationFailure(item))) return false;
+      const marker = await this.loadGuestCheckoutMarker(client, current.orderId);
+      if (marker === false) return false;
+      const items = await this.loadEligibleGuestCartItems(client, owner.cartId);
+      if (!items) return false;
 
-      const fabricItems = items.filter((item) => item.fabric_id !== null);
-      if (fabricItems.some((item) =>
-        item.fabric_reservation_order_id !== binding.orderId ||
-        item.fabric_reservation_cart_id !== owner.cartId
-      )) return false;
+      if (!marker) return this.hasExactGuestReservations(client, owner.cartId, current.orderId, items);
 
-      // Match the fabric order-item IDs used by payment reconciliation, not just the cart.
-      const expectedReservations = new Set(fabricItems.map((item) => item.fabric_reservation_id));
-      const { rows } = await client.query<{ order_item_id: string | null; reservation_id: string | null }>(
-        `select oi.id as order_item_id, fr.id as reservation_id
-         from (select id, fabric_id, quantity from order_items
-               where order_id = $1 and fabric_id is not null) oi
-         full join (select id, order_item_id, fabric_id, quantity from fabric_reservations
-                    where order_id = $1 and status = 'active') fr
-           on fr.order_item_id = oi.id and fr.fabric_id = oi.fabric_id and fr.quantity = oi.quantity`,
-        [binding.orderId],
-      );
-      return rows.length === fabricItems.length &&
-        new Set(rows.map(({ order_item_id }) => order_item_id)).size === rows.length &&
-        rows.every(({ order_item_id, reservation_id }) =>
-          order_item_id !== null && reservation_id !== null && expectedReservations.has(reservation_id));
+      const expiresAt = marker.expiresAtSeconds * 1_000;
+      if (marker.cartRevision !== current.cartRevision || sessionExpiresAt?.getTime() !== expiresAt ||
+          expiresAt <= current.snapshotTime.getTime() ||
+          expiresAt > guestCheckoutDeadline(current.cartExpiresAt, items)) return false;
+
+      const savedLines = await this.loadMatchingGuestOrderLines(client, current.orderId, items);
+      return savedLines !== null && this.hasExactGuestReservations(client, owner.cartId, current.orderId, items, savedLines);
     }, true);
+  }
+
+  private async loadGuestCheckoutMarker(client: Queryable, orderId: string) {
+    const { rows } = await client.query<{ marker: unknown; created_at: Date }>(
+      `select metadata->'guestAttempt' as marker, created_at from order_events
+       where order_id = $1 and event_type = 'checkout.materialized' and metadata ? 'guestAttempt'
+       limit 2`,
+      [orderId],
+    );
+    // Only an absent marker gets legacy behavior; an invalid marker fails closed.
+    if (rows.length === 0) return null;
+    if (rows.length !== 1) return false;
+    const marker = parseGuestCheckoutMarker(rows[0].marker);
+    if (!marker) return false;
+    const createdAt = rows[0].created_at.getTime();
+    const lifetime = marker.expiresAtSeconds * 1_000 - createdAt;
+    if (!Number.isFinite(createdAt) || lifetime < guestMinimumSessionLifetimeMs ||
+        lifetime > guestMaximumSessionLifetimeMs) return false;
+    return { ...marker, retryUntil: new Date(createdAt + guestRetryWindowMs) };
+  }
+
+  private async loadEligibleGuestCartItems(client: Queryable, cartId: string) {
+    const items = await this.loadCartItems(client, cartId);
+    if (items.length === 0 || new Set(items.map((item) => item.cart_item_id)).size !== items.length ||
+        items.some((item) => validationFailure(item))) return null;
+    return items;
+  }
+
+  private async loadMatchingGuestOrderLines(client: Queryable, orderId: string, items: CartItemRow[]) {
+    const { rows } = await client.query<CheckoutCatalogLine & { id: string }>(
+      `select id, listing_id, listing_price_variant_id, stripe_price_id, stripe_product_id,
+              fabric_id, quantity, unit_amount_cents, currency
+       from order_items where order_id = $1`,
+      [orderId],
+    );
+    const currentKeys = items.map(catalogLineKey).sort();
+    const savedKeys = rows.map(catalogLineKey).sort();
+    return currentKeys.length === savedKeys.length && currentKeys.every((key, i) => key === savedKeys[i])
+      ? rows : null;
+  }
+
+  private async hasExactGuestReservations(
+    client: Queryable,
+    cartId: string,
+    orderId: string,
+    items: CartItemRow[],
+    savedLines?: (CheckoutCatalogLine & { id: string })[],
+  ) {
+    const fabricItems = items.filter((item) => item.fabric_id !== null);
+    if (fabricItems.some((item) => item.fabric_reservation_order_id !== orderId ||
+        item.fabric_reservation_cart_id !== cartId)) return false;
+
+    // Match the fabric order-item IDs used by payment reconciliation, not just the cart.
+    const expectedReservations = new Map(fabricItems.map((item) => [item.fabric_reservation_id, item]));
+    const savedKeys = savedLines && new Map(savedLines.map((line) => [line.id, catalogLineKey(line)]));
+    const { rows } = await client.query<{ order_item_id: string | null; reservation_id: string | null }>(
+      `select oi.id as order_item_id, fr.id as reservation_id
+       from (select id, fabric_id, quantity from order_items
+             where order_id = $1 and fabric_id is not null) oi
+       full join (select id, order_item_id, fabric_id, quantity from fabric_reservations
+                  where order_id = $1 and status = 'active') fr
+         on fr.order_item_id = oi.id and fr.fabric_id = oi.fabric_id and fr.quantity = oi.quantity`,
+      [orderId],
+    );
+    return rows.length === fabricItems.length &&
+      new Set(rows.map(({ order_item_id }) => order_item_id)).size === rows.length &&
+      rows.every(({ order_item_id, reservation_id }) => {
+        const item = expectedReservations.get(reservation_id);
+        return order_item_id !== null && reservation_id !== null && item !== undefined &&
+          (!savedKeys || savedKeys.get(order_item_id) === catalogLineKey(item));
+      });
   }
 
   async prepareCheckout(
     owner: CheckoutCartOwner,
     contact: CheckoutContact,
     policyAssertion: PolicyAssertion,
+    signAttempt?: GuestCheckoutAttemptSigner,
   ): Promise<PreparedCheckout> {
     const prepared = await this.withTransaction(async (client) => {
       const cart = await this.lockCheckoutCart(client, owner);
@@ -650,6 +802,35 @@ export class CheckoutRepository {
         });
       }
 
+      let guestAttempt: GuestCheckoutAttempt | undefined;
+      let guestMarker: GuestCheckoutMarker | undefined;
+      let materializedAt: Date | null = null;
+      if ("sessionId" in owner && signAttempt) {
+        const time = await client.query<{ materialized_at: Date }>(
+          "select date_trunc('milliseconds', clock_timestamp()) as materialized_at",
+        );
+        materializedAt = time.rows[0].materialized_at;
+        const now = materializedAt.getTime();
+        const expiresAtSeconds = Math.floor(Math.min(
+          guestCheckoutDeadline(cart.expires_at, items), now + guestMaximumSessionLifetimeMs,
+        ) / 1_000);
+        if (!Number.isFinite(expiresAtSeconds) || expiresAtSeconds * 1_000 - now < guestMinimumSessionLifetimeMs) {
+          throw new CheckoutNeedsReviewError("The cart or a fabric reservation expires too soon to start checkout.");
+        }
+
+        const request = {
+          customerEmail: contact.customerEmail,
+          expiresAtSeconds,
+          lines: lines.map(({ quantity, stripePriceId }) => ({ quantity, stripePriceId })),
+          orderId
+        };
+        const fingerprint = signAttempt(request);
+        guestMarker = parseGuestCheckoutMarker({ version: 1, cartRevision: cart.revision, expiresAtSeconds, fingerprint }) ??
+          undefined;
+        if (!guestMarker) throw new Error("Invalid guest checkout attempt fingerprint or revision.");
+        guestAttempt = { request, fingerprint, retryUntil: new Date(now + guestRetryWindowMs) };
+      }
+
       await client.query(
         "update carts set status = 'checkout_started' where id = $1",
         [cart.id],
@@ -657,10 +838,10 @@ export class CheckoutRepository {
       await client.query(
         `
           insert into order_events (
-            order_id, actor_type, event_type, to_value, metadata
-          ) values ($1, 'customer', 'checkout.materialized', 'checkout_started', $2::jsonb)
+            order_id, actor_type, event_type, to_value, metadata, created_at
+          ) values ($1, 'customer', 'checkout.materialized', 'checkout_started', $2::jsonb, coalesce($3, now()))
         `,
-        [orderId, JSON.stringify({ cartId: cart.id })],
+        [orderId, JSON.stringify({ cartId: cart.id, guestAttempt: guestMarker }), materializedAt],
       );
 
       return {
@@ -669,6 +850,7 @@ export class CheckoutRepository {
         cartStatus: cart.status,
         customerEmail: contact.customerEmail,
         existingStripeSessionId: null,
+        ...(guestAttempt && { guestAttempt }),
         lines,
         orderId,
         policySnapshot,
@@ -770,6 +952,7 @@ export class CheckoutRepository {
           select stripe_checkout_session_id
           from orders
           where id = $1 and status = 'pending_payment'
+            and payment_status in ('unpaid', 'checkout_started', 'failed')
           for update
         `,
         [orderId],
@@ -846,6 +1029,7 @@ export class CheckoutRepository {
           authenticated_user_id,
           customer_id,
           customer_contact_id,
+          expires_at,
           status,
           currency,
           subtotal_cents,
@@ -881,7 +1065,7 @@ export class CheckoutRepository {
     }
   }
 
-  async markProviderFailure(orderId: string) {
+  async markProviderFailure(orderId: string, guard?: "first_unbound_guest") {
     await this.pool.query(
       `
         update orders
@@ -889,21 +1073,24 @@ export class CheckoutRepository {
         where id = $1
           and status = 'pending_payment'
           and payment_status in ('unpaid', 'checkout_started', 'failed')
+          and (not $2::boolean or (payment_status = 'unpaid' and stripe_checkout_session_id is null))
       `,
-      [orderId],
+      [orderId, guard === "first_unbound_guest"],
     );
   }
 
   async markCatalogUnavailable(
     orderId: string,
+    guard?: "first_unbound_guest",
   ): Promise<CatalogUnavailableDisposition> {
     return this.withTransaction(async (client) => {
-      const orderResult = await client.query<CatalogFailureOrderRow>(
+      const orderResult = await client.query<RetiredOrderRow>(
         `
           select
             o.cart_id,
             o.status,
-            o.payment_status
+            o.payment_status,
+            o.stripe_checkout_session_id
           from orders o
           where o.id = $1
           for update
@@ -915,7 +1102,9 @@ export class CheckoutRepository {
       if (
         !order ||
         order.status !== "pending_payment" ||
-        !["unpaid", "checkout_started", "failed"].includes(order.payment_status)
+        !["unpaid", "checkout_started", "failed"].includes(order.payment_status) ||
+        (guard === "first_unbound_guest" &&
+          (order.payment_status !== "unpaid" || order.stripe_checkout_session_id !== null))
       ) {
         return { cartId: order?.cart_id ?? null, cartStatus: null, orderRetired: false };
       }
@@ -1438,6 +1627,7 @@ export class CheckoutRepository {
           fr.order_id as fabric_reservation_order_id,
           fr.cart_id as fabric_reservation_cart_id,
           fr.fabric_id as fabric_reservation_fabric_id,
+          fr.expires_at as fabric_reservation_expires_at,
           fr.expires_at > now() as fabric_reservation_unexpired,
           a.cart_id as asset_cart_id,
           a.listing_id as asset_listing_id,

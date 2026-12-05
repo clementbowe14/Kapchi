@@ -44,12 +44,28 @@ export type CheckoutLine = {
   stripePriceId: string;
 };
 
+export type GuestCheckoutReplayInput = {
+  customerEmail: string;
+  lines: Pick<CheckoutLine, "quantity" | "stripePriceId">[];
+  orderId: string;
+  expiresAtSeconds: number;
+};
+
+export type GuestCheckoutAttempt = {
+  request: GuestCheckoutReplayInput;
+  fingerprint: string;
+  retryUntil: Date;
+};
+
+export type GuestCheckoutAttemptSigner = (input: GuestCheckoutReplayInput) => string;
+
 export type PreparedCheckout = {
   cartId: string;
   cartRevision: number;
   cartStatus: "active" | "checkout_started";
   customerEmail: string;
   existingStripeSessionId: string | null;
+  guestAttempt?: GuestCheckoutAttempt;
   lines: CheckoutLine[];
   orderId: string;
   policySnapshot: CustomerPolicySnapshot;
