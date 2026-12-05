@@ -242,6 +242,30 @@ databaseDescribe("Guest checkout retries against PostgreSQL", () => {
     expect(stripe.payable.size).toBe(1);
   });
 
+  it("stays retryable without sending a second create while the first request is in flight", async () => {
+    const { owner } = await seedCart();
+    const stripe = fakeStripe();
+    const entered = gate();
+    const release = gate();
+    stripe.pauseCreate(async () => { entered.open(); await release.wait; });
+    const initial = expect(makeService(stripe).startCheckout(owner, contact, policy))
+      .rejects.toMatchObject({ name: "CheckoutProviderError" });
+    try {
+      await Promise.race([entered.wait, initial]);
+      await expect(makeService(stripe).resumeGuestCheckout(owner))
+        .rejects.toMatchObject({ name: "CheckoutProviderError" });
+      expect(stripe.create).toHaveBeenCalledOnce();
+    } finally {
+      release.open();
+      await initial;
+    }
+    await expect(makeService(stripe).resumeGuestCheckout(owner)).resolves.toMatchObject({
+      checkoutSessionId: [...stripe.payable.values()][0].session.id
+    });
+    expect(stripe.create).toHaveBeenCalledTimes(2);
+    expect(stripe.payable.size).toBe(1);
+  });
+
   it("replays safely after a transient failure to save the recovered binding", async () => {
     const { owner } = await seedCart();
     const stripe = fakeStripe();
@@ -256,6 +280,34 @@ databaseDescribe("Guest checkout retries against PostgreSQL", () => {
     expect(stripe.create).toHaveBeenCalledTimes(3);
     expect(stripe.payable.size).toBe(1);
   });
+
+  it.each([false, true])(
+    "recovers the first provider result when its binding response fails (committed: %s)",
+    async (committed) => {
+      const { owner } = await seedCart();
+      const stripe = fakeStripe("succeeds");
+      const repository = new CheckoutRepository(pool);
+      const bind = repository.finalizeCheckout.bind(repository);
+      vi.spyOn(repository, "finalizeCheckout").mockImplementationOnce(async (...args) => {
+        if (committed) await bind(...args);
+        throw new Error("temporary error saving first binding");
+      });
+      await expect(makeService(stripe, { repository }).startCheckout(owner, contact, policy))
+        .rejects.toMatchObject({ name: "CheckoutProviderError" });
+      const { rows: [first] } = await pool.query(
+        "select id, payment_status, stripe_checkout_session_id from orders where cart_id = $1",
+        [owner.cartId],
+      );
+      const sessionId = [...stripe.payable.values()][0].session.id;
+      expect(first.payment_status).toBe(committed ? "checkout_started" : "failed");
+      expect(first.stripe_checkout_session_id).toBe(committed ? sessionId : null);
+      await expect(makeService(stripe).resumeGuestCheckout(owner))
+        .resolves.toMatchObject({ orderId: first.id, checkoutSessionId: sessionId });
+      expect(stripe.create).toHaveBeenCalledTimes(committed ? 1 : 2);
+      if (!committed) expect(stripe.create.mock.calls[1]).toEqual(stripe.create.mock.calls[0]);
+      expect(stripe.payable.size).toBe(1);
+    },
+  );
 
   it("never downgrades a paid order when settlement wins before recovery binds it", async () => {
     const { owner } = await seedCart();

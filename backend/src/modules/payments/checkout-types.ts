@@ -55,6 +55,7 @@ export type GuestCheckoutAttempt = {
   request: GuestCheckoutReplayInput;
   fingerprint: string;
   retryUntil: Date;
+  awaitingInitialResult?: true;
 };
 
 export type GuestCheckoutAttemptSigner = (input: GuestCheckoutReplayInput) => string;

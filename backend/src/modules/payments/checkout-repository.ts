@@ -422,7 +422,8 @@ export class CheckoutRepository {
   async getGuestCheckoutReplay(owner: GuestCheckoutOwner): Promise<GuestCheckoutAttempt | null> {
     return this.withTransaction(async (client) => {
       const candidate = await this.loadGuestCheckoutCandidate(client, owner);
-      if (!candidate?.customerEmail || candidate.paymentStatus !== "failed" || candidate.sessionId !== null) {
+      if (!candidate?.customerEmail || candidate.sessionId !== null ||
+          (candidate.paymentStatus !== "failed" && candidate.paymentStatus !== "unpaid")) {
         return null;
       }
 
@@ -450,7 +451,8 @@ export class CheckoutRepository {
           orderId
         },
         fingerprint: marker.fingerprint,
-        retryUntil: marker.retryUntil
+        retryUntil: marker.retryUntil,
+        ...(candidate.paymentStatus === "unpaid" && { awaitingInitialResult: true })
       };
     }, true);
   }

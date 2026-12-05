@@ -311,15 +311,21 @@ export class CheckoutService {
     const input = this.guestProviderInput(attempt.request);
     const { orderId, expiresAtSeconds } = input;
     const fields = { authMode: "guest", orderId, providerOperation: "create" } as const;
-    this.observe("info", "checkout.provider.requested", fields);
 
     const fingerprint = this.provider.fingerprintGuestSession?.(input);
-    const now = this.clock.now().getTime();
     if (!fingerprint || !matchingGuestFingerprint(attempt.fingerprint, fingerprint) ||
-        !(now < attempt.retryUntil.getTime()) || !Number.isSafeInteger(expiresAtSeconds) ||
+        !Number.isSafeInteger(expiresAtSeconds)) {
+      throw new CheckoutResumeUnavailableError();
+    }
+    if (!attempt.awaitingInitialResult) this.observe("info", "checkout.provider.requested", fields);
+    const now = this.clock.now().getTime();
+    if (!(now < attempt.retryUntil.getTime()) ||
         !(expiresAtSeconds * 1000 - now >= minimumGuestSessionLifetimeMs)) {
       throw new CheckoutResumeUnavailableError();
     }
+    // Only a durably failed first request can be replayed. While it is in flight,
+    // keep the customer's Resume action retryable without calling Stripe again.
+    if (attempt.awaitingInitialResult) throw new CheckoutProviderError();
 
     let created: CheckoutProviderSession;
     try {
@@ -341,6 +347,17 @@ export class CheckoutService {
           throw alreadyComplete({ orderId, publicOrderNumber: status.publicOrderNumber, sessionId: created.id });
         }
         throw new CheckoutResumeUnavailableError();
+      }
+      if (mode === "first_unbound_guest") {
+        // The write may have committed even if its response was lost. The guard
+        // leaves an already bound or settled order alone.
+        try {
+          await this.repository.markProviderFailure(orderId, mode);
+        } catch (error) {
+          this.observe("error", "checkout.persistence.failed", {
+            ...safeErrorDetails(error), operation: "mark_provider_failure", orderId
+          });
+        }
       }
       throw new CheckoutProviderError();
     }

@@ -365,8 +365,14 @@ describe("CheckoutRepository", () => {
       expect(pool.query).not.toHaveBeenCalled();
     });
 
+    it("flags an otherwise eligible unpaid attempt without authorizing replay", async () => {
+      const { pool } = replayPool({ candidates: [{ ...replayCandidate, paymentStatus: "unpaid" }] });
+      await expect(new CheckoutRepository(pool).getGuestCheckoutReplay(context)).resolves.toMatchObject({
+        awaitingInitialResult: true
+      });
+    });
+
     it.each([
-      ["an unpaid first attempt", { candidates: [{ ...replayCandidate, paymentStatus: "unpaid" }] }],
       ["a bound attempt", { candidates: [{ ...replayCandidate, sessionId: binding.sessionId }] }],
       ["missing policy evidence", { candidates: [{ ...replayCandidate, hasPolicy: false }] }],
       ["an unresolved sibling marked catalog unavailable", { candidates: [replayCandidate, { ...replayCandidate, hasCatalogFailure: true }] }],
